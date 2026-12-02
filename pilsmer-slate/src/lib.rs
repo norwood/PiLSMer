@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::ops::RangeBounds;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,7 +16,7 @@ use sha2::{Digest, Sha256};
 use slatedb::config::{CompactorOptions, Settings, SizeTieredCompactionSchedulerOptions};
 use slatedb::object_store::path::Path as ObjectStorePath;
 use slatedb::object_store::ObjectStore;
-use slatedb::{CompactorBuilder, Db, DbIterator};
+use slatedb::{ByteRangeBounds, CompactorBuilder, Db, DbIterator};
 use thiserror::Error;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
@@ -638,22 +637,20 @@ impl PiLsmDb {
         Ok(Some(explain_envelope(&envelope, encoded.len())))
     }
 
-    pub async fn scan<K, R>(&self, range: R) -> Result<PiLsmIterator>
+    pub async fn scan<R>(&self, range: R) -> Result<PiLsmIterator>
     where
-        K: AsRef<[u8]> + Send,
-        R: RangeBounds<K> + Send,
+        R: ByteRangeBounds + Send,
     {
         self.scan_with_options(range, ScanOptions::default()).await
     }
 
-    pub async fn scan_with_options<K, R>(
+    pub async fn scan_with_options<R>(
         &self,
         range: R,
         options: ScanOptions,
     ) -> Result<PiLsmIterator>
     where
-        K: AsRef<[u8]> + Send,
-        R: RangeBounds<K> + Send,
+        R: ByteRangeBounds + Send,
     {
         Ok(PiLsmIterator {
             inner: self.inner.scan(range).await?,
@@ -668,10 +665,9 @@ impl PiLsmDb {
         })
     }
 
-    pub async fn scan_envelopes<K, R>(&self, range: R) -> Result<PiLsmEnvelopeIterator>
+    pub async fn scan_envelopes<R>(&self, range: R) -> Result<PiLsmEnvelopeIterator>
     where
-        K: AsRef<[u8]> + Send,
-        R: RangeBounds<K> + Send,
+        R: ByteRangeBounds + Send,
     {
         Ok(PiLsmEnvelopeIterator {
             inner: self.inner.scan(range).await?,
@@ -679,10 +675,9 @@ impl PiLsmDb {
         })
     }
 
-    pub async fn scan_explain<K, R>(&self, range: R) -> Result<PiLsmExplainIterator>
+    pub async fn scan_explain<R>(&self, range: R) -> Result<PiLsmExplainIterator>
     where
-        K: AsRef<[u8]> + Send,
-        R: RangeBounds<K> + Send,
+        R: ByteRangeBounds + Send,
     {
         Ok(PiLsmExplainIterator {
             inner: self.inner.scan(range).await?,
@@ -692,7 +687,7 @@ impl PiLsmDb {
 
     pub async fn metrics(&self) -> Result<PiLsmMetrics> {
         let mut metrics = PiLsmMetrics::new();
-        let mut values = self.scan_explain::<Vec<u8>, _>(Vec::<u8>::new()..).await?;
+        let mut values = self.scan_explain(..).await?;
         while let Some(kv) = values.next().await? {
             metrics.observe(&kv.explain);
         }
@@ -1435,10 +1430,7 @@ mod tests {
         db.plan_key(b"a", PlanOptions::default()).await.unwrap();
         db.put(b"b", b"def").await.unwrap();
 
-        let mut iter = db
-            .scan::<Vec<u8>, _>(b"a".to_vec()..b"z".to_vec())
-            .await
-            .unwrap();
+        let mut iter = db.scan(b"a".to_vec()..b"z".to_vec()).await.unwrap();
         assert_eq!(
             iter.next().await.unwrap().unwrap().value,
             Bytes::from_static(b"abc")
@@ -1479,10 +1471,7 @@ mod tests {
             )))
         ));
 
-        let mut iter = db
-            .scan::<Vec<u8>, _>(b"a".to_vec()..b"z".to_vec())
-            .await
-            .unwrap();
+        let mut iter = db.scan(b"a".to_vec()..b"z".to_vec()).await.unwrap();
         assert!(matches!(
             iter.next().await,
             Err(PiLsmDbError::Core(PiLsmError::DecodeLimitExceeded(
@@ -1512,7 +1501,7 @@ mod tests {
         ));
 
         let mut raw_iter = db
-            .scan_with_options::<Vec<u8>, _>(
+            .scan_with_options(
                 b"a".to_vec()..b"z".to_vec(),
                 ScanOptions {
                     reconstruct: false,
@@ -1536,7 +1525,7 @@ mod tests {
         db.put(b"b", b"def").await.unwrap();
 
         let mut envelopes = db
-            .scan_envelopes::<Vec<u8>, _>(b"a".to_vec()..b"z".to_vec())
+            .scan_envelopes(b"a".to_vec()..b"z".to_vec())
             .await
             .unwrap();
         assert!(matches!(
@@ -1549,10 +1538,7 @@ mod tests {
         ));
         assert!(envelopes.next().await.unwrap().is_none());
 
-        let mut explain = db
-            .scan_explain::<Vec<u8>, _>(b"a".to_vec()..b"z".to_vec())
-            .await
-            .unwrap();
+        let mut explain = db.scan_explain(b"a".to_vec()..b"z".to_vec()).await.unwrap();
         assert_eq!(
             explain.next().await.unwrap().unwrap().explain.storage_class,
             StorageClass::Plan

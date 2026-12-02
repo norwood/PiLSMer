@@ -16,5 +16,5 @@ clap = { version = "4", features = ["derive"] }
 futures = "0.3"
 pilsmer-core = { path = "../pilsmer-core" }
 pilsmer-slate = { path = "../pilsmer-slate" }
-slatedb = "0.13.1"
+slatedb = "0.18.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

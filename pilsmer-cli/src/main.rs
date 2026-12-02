@@ -23,7 +23,7 @@ use pilsmer_slate::{
 use slatedb::object_store::local::LocalFileSystem;
 use slatedb::object_store::path::Path as ObjectStorePath;
 use slatedb::object_store::{
-    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
 };
 use slatedb::Db;
@@ -641,7 +641,7 @@ fn strip_matching_quotes(value: &str, quote: char) -> Option<&str> {
 
 async fn plan_all(db: &PiLsmDb, plan_options: &PlanOptions) -> Result<VacuumAllReport> {
     let mut keys = Vec::new();
-    let mut envelopes = db.scan_envelopes::<Vec<u8>, _>(Vec::<u8>::new()..).await?;
+    let mut envelopes = db.scan_envelopes(..).await?;
     while let Some(kv) = envelopes.next().await? {
         keys.push(kv.key);
     }
@@ -666,7 +666,7 @@ async fn plan_all(db: &PiLsmDb, plan_options: &PlanOptions) -> Result<VacuumAllR
 
 async fn migrate_all(db: &PiLsmDb, plan_options: &PlanOptions) -> Result<VacuumAllReport> {
     let mut keys = Vec::new();
-    let mut envelopes = db.scan_envelopes::<Vec<u8>, _>(Vec::<u8>::new()..).await?;
+    let mut envelopes = db.scan_envelopes(..).await?;
     while let Some(kv) = envelopes.next().await? {
         keys.push(kv.key);
     }
@@ -696,7 +696,7 @@ async fn vacuum_all(
 ) -> Result<VacuumAllReport> {
     let start = Instant::now();
     let mut keys = Vec::new();
-    let mut envelopes = db.scan_envelopes::<Vec<u8>, _>(Vec::<u8>::new()..).await?;
+    let mut envelopes = db.scan_envelopes(..).await?;
     while let Some(kv) = envelopes.next().await? {
         keys.push(kv.key);
     }
@@ -1820,15 +1820,6 @@ impl ObjectStore for CountingObjectStore {
         self.inner.get_opts(location, options).await
     }
 
-    async fn get_range(
-        &self,
-        location: &ObjectStorePath,
-        range: Range<u64>,
-    ) -> slatedb::object_store::Result<bytes::Bytes> {
-        self.counters.add_get();
-        self.inner.get_range(location, range).await
-    }
-
     async fn get_ranges(
         &self,
         location: &ObjectStorePath,
@@ -1838,13 +1829,11 @@ impl ObjectStore for CountingObjectStore {
         self.inner.get_ranges(location, ranges).await
     }
 
-    async fn head(&self, location: &ObjectStorePath) -> slatedb::object_store::Result<ObjectMeta> {
-        self.counters.add_get();
-        self.inner.head(location).await
-    }
-
-    async fn delete(&self, location: &ObjectStorePath) -> slatedb::object_store::Result<()> {
-        self.inner.delete(location).await
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, slatedb::object_store::Result<ObjectStorePath>>,
+    ) -> BoxStream<'static, slatedb::object_store::Result<ObjectStorePath>> {
+        self.inner.delete_stream(locations)
     }
 
     fn list(
@@ -1872,20 +1861,13 @@ impl ObjectStore for CountingObjectStore {
         self.inner.list_with_delimiter(prefix).await
     }
 
-    async fn copy(
+    async fn copy_opts(
         &self,
         from: &ObjectStorePath,
         to: &ObjectStorePath,
+        options: CopyOptions,
     ) -> slatedb::object_store::Result<()> {
-        self.inner.copy(from, to).await
-    }
-
-    async fn copy_if_not_exists(
-        &self,
-        from: &ObjectStorePath,
-        to: &ObjectStorePath,
-    ) -> slatedb::object_store::Result<()> {
-        self.inner.copy_if_not_exists(from, to).await
+        self.inner.copy_opts(from, to, options).await
     }
 }
 
