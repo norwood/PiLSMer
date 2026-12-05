@@ -1,5 +1,7 @@
+use std::time::Instant;
+
 use crate::codec::{checked_usize, put_u16_le, put_varint, Cursor};
-use crate::error::{PiLsmError, Result};
+use crate::error::{check_deadline, PiLsmError, Result};
 
 pub type StreamFingerprint = [u8; 32];
 
@@ -220,17 +222,29 @@ pub struct ReconstructionPlan {
 
 impl ReconstructionPlan {
     pub(crate) fn encode_payload(&self) -> Vec<u8> {
+        self.encode_payload_before(None)
+            .expect("no encoding deadline")
+    }
+
+    pub(crate) fn encode_payload_before(&self, deadline: Option<Instant>) -> Result<Vec<u8>> {
+        check_deadline(deadline)?;
         let mut out = Vec::new();
         put_varint(&mut out, self.logical_len);
         put_u16_le(&mut out, self.planner_version);
         out.push(self.plan_codec.encode());
         put_varint(&mut out, self.streams.len() as u64);
-        for stream in &self.streams {
+        for (index, stream) in self.streams.iter().enumerate() {
+            if index % 64 == 0 {
+                check_deadline(deadline)?;
+            }
             stream.id.encode(&mut out);
             out.extend_from_slice(&stream.fingerprint);
         }
         put_varint(&mut out, self.chunks.len() as u64);
-        for chunk in &self.chunks {
+        for (index, chunk) in self.chunks.iter().enumerate() {
+            if index % 64 == 0 {
+                check_deadline(deadline)?;
+            }
             match chunk {
                 ChunkRef::Located {
                     stream_ix,
@@ -260,7 +274,8 @@ impl ReconstructionPlan {
             put_varint(&mut out, footer.len() as u64);
             out.extend_from_slice(&footer);
         }
-        out
+        check_deadline(deadline)?;
+        Ok(out)
     }
 
     pub(crate) fn decode_payload(
@@ -268,6 +283,16 @@ impl ReconstructionPlan {
         logical_hash: LogicalHash,
         limits: &crate::envelope::DecodeLimits,
     ) -> Result<Self> {
+        Self::decode_payload_before(payload, logical_hash, limits, None)
+    }
+
+    pub(crate) fn decode_payload_before(
+        payload: &[u8],
+        logical_hash: LogicalHash,
+        limits: &crate::envelope::DecodeLimits,
+        deadline: Option<Instant>,
+    ) -> Result<Self> {
+        check_deadline(deadline)?;
         let mut cursor = Cursor::new(payload);
         let logical_len = cursor.read_varint()?;
         if logical_len > limits.max_logical_len {
@@ -283,7 +308,10 @@ impl ReconstructionPlan {
         }
 
         let mut streams = Vec::with_capacity(checked_usize(stream_count, "stream_count")?);
-        for _ in 0..stream_count {
+        for index in 0..stream_count {
+            if index % 64 == 0 {
+                check_deadline(deadline)?;
+            }
             let id = StreamId::decode(&mut cursor)?;
             let mut fingerprint = [0_u8; 32];
             fingerprint.copy_from_slice(cursor.read_exact(32)?);
@@ -294,10 +322,19 @@ impl ReconstructionPlan {
         if chunk_count > limits.max_chunk_count {
             return Err(PiLsmError::DecodeLimitExceeded("chunk_count"));
         }
+        // The smallest chunk has a tag, a length, and one literal byte.
+        if chunk_count > logical_len || chunk_count > (cursor.remaining() / 3) as u64 {
+            return Err(PiLsmError::InvalidPlan(
+                "chunk count exceeds available data",
+            ));
+        }
 
         let mut chunks = Vec::with_capacity(checked_usize(chunk_count, "chunk_count")?);
         let mut covered_len = 0_u64;
-        for _ in 0..chunk_count {
+        for index in 0..chunk_count {
+            if index % 64 == 0 {
+                check_deadline(deadline)?;
+            }
             let chunk = match cursor.read_u8()? {
                 0 => {
                     let stream_ix = cursor.read_varint()?;
@@ -371,6 +408,7 @@ impl ReconstructionPlan {
             ));
         }
 
+        check_deadline(deadline)?;
         Ok(Self {
             logical_len,
             logical_hash,

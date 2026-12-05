@@ -124,20 +124,28 @@ impl ByteStream for Sha256CounterStream {
         let end_offset = offset
             .checked_add(len as u64)
             .ok_or(PiLsmError::ArithmeticOverflow)?;
-        let end_block = end_offset.saturating_add(31) / 32;
+        let end_block = end_offset.div_ceil(32);
 
-        let mut bytes = Vec::with_capacity(((end_block - start_block) as usize) * 32);
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|_| PiLsmError::DecodeLimitExceeded("stream read length"))?;
         for block_ix in start_block..end_block {
             let mut hasher = Sha256::new();
             hasher.update(b"PiLSMer sha256-counter:v1");
             hasher.update(self.seed);
             hasher.update(block_ix.to_le_bytes());
-            bytes.extend_from_slice(&hasher.finalize());
+            let block = hasher.finalize();
+            let start = if block_ix == start_block {
+                block_offset
+            } else {
+                0
+            };
+            let end = start + (32 - start).min(len - bytes.len());
+            bytes.extend_from_slice(&block[start..end]);
         }
 
-        Ok(Bytes::copy_from_slice(
-            &bytes[block_offset..block_offset + len],
-        ))
+        Ok(Bytes::from(bytes))
     }
 }
 
@@ -189,6 +197,7 @@ impl ByteStream for PrefixByteStream {
 #[derive(Clone, Default)]
 pub struct StreamRegistry {
     streams: HashMap<StreamId, Arc<dyn ByteStream>>,
+    resolve_builtins: bool,
 }
 
 impl StreamRegistry {
@@ -201,12 +210,36 @@ impl StreamRegistry {
         self
     }
 
+    pub fn with_builtins(mut self) -> Self {
+        self.resolve_builtins = true;
+        self
+    }
+
     pub fn register(&mut self, stream: Arc<dyn ByteStream>) {
         self.streams.insert(stream.id(), stream);
     }
 
     pub fn get(&self, id: &StreamId) -> Option<Arc<dyn ByteStream>> {
-        self.streams.get(id).cloned()
+        if let Some(stream) = self.streams.get(id) {
+            return Some(stream.clone());
+        }
+        if !self.resolve_builtins {
+            return None;
+        }
+
+        let stream: Arc<dyn ByteStream> = match *id {
+            StreamId::Sha256CounterV1 { seed } => Arc::new(Sha256CounterStream::new(seed)),
+            StreamId::PiHexFractionPrefixV1 { bytes, .. } => {
+                Arc::new(pi_hex_fraction_prefix_stream(bytes).ok()?)
+            }
+            StreamId::EHexFractionPrefixV1 { bytes, .. } => {
+                Arc::new(e_hex_fraction_prefix_stream(bytes).ok()?)
+            }
+            StreamId::Sqrt2HexFractionPrefixV1 { bytes, .. } => {
+                Arc::new(sqrt2_hex_fraction_prefix_stream(bytes).ok()?)
+            }
+        };
+        (stream.id() == *id).then_some(stream)
     }
 }
 
@@ -265,6 +298,8 @@ mod tests {
             hex::encode(bytes),
             "16777a3a493883fed970fb23fb80f7a3e979b07275cd6ff1f71ceb2dc1fc52561fd017e932d2b95e"
         );
+        let last_addressable_byte = stream.read_at(u64::MAX - 1, 1).await.unwrap();
+        assert_eq!(last_addressable_byte.as_ref(), &[0xe5]);
     }
 
     #[tokio::test]

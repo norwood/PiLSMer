@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 
 use crate::codec::varint_len;
-use crate::error::{PiLsmError, Result};
+use crate::error::{check_deadline, PiLsmError, Result};
 use crate::plan::{
     ChunkRef, ChunkTransform, LogicalHash, LogicalHashKind, PlanCodec, PlanStream,
     ReconstructionPlan,
@@ -45,7 +45,7 @@ impl Default for PlanOptions {
 #[derive(Clone)]
 pub struct Planner {
     indexes: Vec<Arc<StreamIndex>>,
-    registry: StreamRegistry,
+    reconstructor: Reconstructor,
     options: PlanOptions,
 }
 
@@ -57,13 +57,26 @@ impl Planner {
     ) -> Self {
         Self {
             indexes,
-            registry,
+            reconstructor: Reconstructor::new(registry),
             options,
         }
     }
 
     pub async fn plan(&self, bytes: &[u8]) -> Result<ReconstructionPlan> {
-        self.plan_with_options_ref(bytes, &self.options).await
+        self.plan_before(bytes, &self.options, None).await
+    }
+
+    pub fn with_reconstructor(mut self, reconstructor: Reconstructor) -> Self {
+        self.reconstructor = reconstructor;
+        self
+    }
+
+    pub async fn plan_pure(&self, bytes: &[u8]) -> Result<ReconstructionPlan> {
+        let options = PlanOptions {
+            allow_literals: false,
+            ..self.options.clone()
+        };
+        self.plan_with_options(bytes, options).await
     }
 
     pub fn stream_prefix_bytes_indexed(&self) -> u64 {
@@ -75,14 +88,16 @@ impl Planner {
         bytes: &[u8],
         options: PlanOptions,
     ) -> Result<ReconstructionPlan> {
-        self.plan_with_options_ref(bytes, &options).await
+        self.plan_before(bytes, &options, None).await
     }
 
-    async fn plan_with_options_ref(
+    pub async fn plan_before(
         &self,
         bytes: &[u8],
         options: &PlanOptions,
+        deadline: Option<Instant>,
     ) -> Result<ReconstructionPlan> {
+        check_deadline(deadline)?;
         let streams = self
             .indexes
             .iter()
@@ -92,9 +107,12 @@ impl Planner {
             })
             .collect::<Vec<_>>();
 
-        let choices = self.choose_chunks(bytes, options)?;
+        let choices = self.choose_chunks(bytes, options, deadline)?;
         let mut chunks = Vec::with_capacity(choices.len());
-        for choice in choices {
+        for (index, choice) in choices.into_iter().enumerate() {
+            if index % 64 == 0 {
+                check_deadline(deadline)?;
+            }
             match choice {
                 Choice::Located {
                     stream_ix,
@@ -122,17 +140,24 @@ impl Planner {
             chunks,
         };
 
-        let reconstructed = Reconstructor::new(self.registry.clone())
-            .reconstruct(&plan)
+        let reconstructed = self
+            .reconstructor
+            .reconstruct_before(&plan, u64::MAX, deadline)
             .await?;
         if reconstructed.as_ref() != bytes {
             return Err(PiLsmError::LogicalHashMismatch);
         }
 
+        check_deadline(deadline)?;
         Ok(plan)
     }
 
-    fn choose_chunks(&self, bytes: &[u8], options: &PlanOptions) -> Result<Vec<Choice>> {
+    fn choose_chunks(
+        &self,
+        bytes: &[u8],
+        options: &PlanOptions,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<Choice>> {
         if options.max_plan_millis_per_value == 0 {
             return Err(PiLsmError::PlanningFailed("planning budget exceeded"));
         }
@@ -147,8 +172,11 @@ impl Planner {
         });
 
         for i in (0..n).rev() {
-            if i % 64 == 0 && started.elapsed() > budget {
-                return Err(PiLsmError::PlanningFailed("planning budget exceeded"));
+            if i % 64 == 0 {
+                check_deadline(deadline)?;
+                if started.elapsed() > budget {
+                    return Err(PiLsmError::PlanningFailed("planning budget exceeded"));
+                }
             }
             let mut best: Option<State> = None;
             for candidate in self.candidates_at(bytes, i, options) {
@@ -174,6 +202,7 @@ impl Planner {
         let mut out = Vec::new();
         let mut i = 0;
         while i < n {
+            check_deadline(deadline)?;
             let state = dp[i]
                 .as_ref()
                 .ok_or(PiLsmError::PlanningFailed("target cannot be covered"))?;
@@ -197,6 +226,9 @@ impl Planner {
             let needle = &bytes[pos..pos + len];
             for (stream_ix, index) in self.indexes.iter().enumerate() {
                 for found in index.find_candidates(needle) {
+                    if found.offset.saturating_add(u64::from(found.len)) > options.max_prefix_len {
+                        continue;
+                    }
                     candidates.push(Choice::Located {
                         stream_ix,
                         offset: found.offset,
@@ -373,6 +405,35 @@ mod tests {
         assert!(matches!(
             plan.chunks.last(),
             Some(ChunkRef::Literal { bytes }) if bytes.as_ref() == b"z"
+        ));
+    }
+
+    #[tokio::test]
+    async fn per_run_prefix_excludes_chunks_that_cross_its_boundary() {
+        let stream = prefix_stream(b"abc");
+        let registry = StreamRegistry::new().with_stream(stream.clone());
+        let index = StreamIndex::build(
+            stream,
+            StreamIndexOptions {
+                max_prefix_len: 3,
+                ..StreamIndexOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        let planner = Planner::new(vec![Arc::new(index)], registry, PlanOptions::default());
+        let shortened = PlanOptions {
+            max_prefix_len: 1,
+            ..PlanOptions::default()
+        };
+        assert!(planner.plan(b"ab").await.is_ok());
+        assert!(planner
+            .plan_with_options(b"a", shortened.clone())
+            .await
+            .is_ok());
+        assert!(matches!(
+            planner.plan_with_options(b"ab", shortened).await,
+            Err(PiLsmError::PlanningFailed(_))
         ));
     }
 

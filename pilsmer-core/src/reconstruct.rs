@@ -1,6 +1,8 @@
+use std::time::Instant;
+
 use bytes::{Bytes, BytesMut};
 
-use crate::error::{PiLsmError, Result};
+use crate::error::{check_deadline, PiLsmError, Result};
 use crate::plan::{compute_logical_hash, ChunkRef, ChunkTransform, ReconstructionPlan};
 use crate::stream::StreamRegistry;
 
@@ -23,6 +25,16 @@ impl Reconstructor {
         plan: &ReconstructionPlan,
         max_logical_len: u64,
     ) -> Result<Bytes> {
+        self.reconstruct_before(plan, max_logical_len, None).await
+    }
+
+    pub async fn reconstruct_before(
+        &self,
+        plan: &ReconstructionPlan,
+        max_logical_len: u64,
+        deadline: Option<Instant>,
+    ) -> Result<Bytes> {
+        check_deadline(deadline)?;
         if plan.logical_len > max_logical_len {
             return Err(PiLsmError::DecodeLimitExceeded("max_reconstruct_bytes"));
         }
@@ -30,8 +42,12 @@ impl Reconstructor {
         let cap = usize::try_from(plan.logical_len)
             .map_err(|_| PiLsmError::DecodeLimitExceeded("logical_len"))?;
         let mut out = BytesMut::with_capacity(cap);
+        let mut streams = vec![None; plan.streams.len()];
 
-        for chunk in &plan.chunks {
+        for (index, chunk) in plan.chunks.iter().enumerate() {
+            if index % 64 == 0 {
+                check_deadline(deadline)?;
+            }
             match chunk {
                 ChunkRef::Located {
                     stream_ix,
@@ -39,26 +55,36 @@ impl Reconstructor {
                     len,
                     transform,
                 } => {
-                    let stream_meta = plan
-                        .streams
-                        .get(*stream_ix as usize)
+                    let stream_ix = *stream_ix as usize;
+                    let slot = streams
+                        .get_mut(stream_ix)
                         .ok_or(PiLsmError::MissingStream)?;
-                    let stream = self
-                        .registry
-                        .get(&stream_meta.id)
-                        .ok_or(PiLsmError::MissingStream)?;
-                    if stream.fingerprint() != stream_meta.fingerprint {
-                        return Err(PiLsmError::StreamFingerprintMismatch);
+                    if slot.is_none() {
+                        let stream_meta = &plan.streams[stream_ix];
+                        let stream = self
+                            .registry
+                            .get(&stream_meta.id)
+                            .ok_or(PiLsmError::MissingStream)?;
+                        if stream.fingerprint() != stream_meta.fingerprint {
+                            return Err(PiLsmError::StreamFingerprintMismatch);
+                        }
+                        *slot = Some(stream);
                     }
-
-                    let mut bytes = stream.read_at(*offset, *len as usize).await?.to_vec();
-                    apply_transform(&mut bytes, *transform);
-                    out.extend_from_slice(&bytes);
+                    let stream = slot.as_ref().expect("referenced stream was resolved");
+                    let bytes = stream.read_at(*offset, *len as usize).await?;
+                    if matches!(transform, ChunkTransform::Identity) {
+                        out.extend_from_slice(&bytes);
+                    } else {
+                        let mut bytes = bytes.to_vec();
+                        apply_transform(&mut bytes, *transform);
+                        out.extend_from_slice(&bytes);
+                    }
                 }
                 ChunkRef::Literal { bytes } => out.extend_from_slice(bytes),
             }
         }
 
+        check_deadline(deadline)?;
         if out.len() as u64 != plan.logical_len {
             return Err(PiLsmError::InvalidPlan("reconstructed length mismatch"));
         }
@@ -66,6 +92,7 @@ impl Reconstructor {
         if compute_logical_hash(plan.logical_hash.kind, &out) != plan.logical_hash.bytes {
             return Err(PiLsmError::LogicalHashMismatch);
         }
+        check_deadline(deadline)?;
 
         Ok(out.freeze())
     }

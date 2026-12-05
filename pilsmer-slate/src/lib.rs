@@ -1,4 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hasher};
+use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,12 +15,22 @@ use pilsmer_core::{
     StreamRegistry, ValueEnvelope,
 };
 use sha2::{Digest, Sha256};
-use slatedb::config::{CompactorOptions, Settings, SizeTieredCompactionSchedulerOptions};
+use slatedb::admin::Admin;
+use slatedb::compactor::CompactionStatus;
+use slatedb::config::{
+    CompactionWorkerOptions, CompactorOptions, DbReaderOptions, Settings,
+    SizeTieredCompactionSchedulerOptions, Ttl,
+};
 use slatedb::object_store::path::Path as ObjectStorePath;
 use slatedb::object_store::ObjectStore;
-use slatedb::{ByteRangeBounds, CompactorBuilder, Db, DbIterator};
+use slatedb::{
+    ByteRangeBounds, CompactorBuilder, Db, DbIterator, DbReader, DbReaderMode, ErrorKind,
+    IsolationLevel,
+};
 use thiserror::Error;
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
+use tokio::time::{timeout, timeout_at, Instant as Deadline};
+use tokio_util::sync::CancellationToken;
 
 mod compaction_filter;
 
@@ -45,6 +57,7 @@ pub async fn run_compactor_for<P>(
     path: P,
     object_store: Arc<dyn ObjectStore>,
     supplier: Arc<PiLsmCompactionFilterSupplier>,
+    reader: &PiLsmReadOptions,
     run_for: Duration,
 ) -> Result<()>
 where
@@ -54,6 +67,7 @@ where
         path,
         object_store,
         supplier,
+        reader,
         PiLsmCompactorOptions {
             run_for,
             ..PiLsmCompactorOptions::default()
@@ -66,32 +80,114 @@ pub async fn run_compactor_with_options<P>(
     path: P,
     object_store: Arc<dyn ObjectStore>,
     supplier: Arc<PiLsmCompactionFilterSupplier>,
+    reader: &PiLsmReadOptions,
     options: PiLsmCompactorOptions,
 ) -> Result<()>
 where
     P: Into<ObjectStorePath>,
 {
-    let compactor_options = compactor_options(options.clone());
-    let compactor = CompactorBuilder::new(path.into(), object_store)
-        .with_options(compactor_options)
-        .with_compaction_filter_supplier(supplier)
-        .build();
-
-    let mut run_task = tokio::spawn({
-        let compactor = compactor.clone();
-        async move { compactor.run().await }
-    });
-
-    tokio::select! {
-        result = &mut run_task => return flatten_compactor_result(result),
-        _ = tokio::time::sleep(options.run_for) => {}
+    if options.poll_interval.is_zero() {
+        return Err(PiLsmDbError::ZeroCompactionPollInterval);
     }
+    let (supplier, failures) = supplier
+        .as_ref()
+        .clone()
+        .with_reader_options(reader)
+        .track_run();
+    let admin = Admin::builder(path.into(), object_store)
+        .with_compaction_filter_supplier(Arc::new(supplier))
+        .build();
+    let cancellation = CancellationToken::new();
+    let _cancel_on_drop = cancellation.clone().drop_guard();
+    // SlateDB spawns its coordinator and worker on the current runtime. Give them
+    // their own runtime so a timed-out startup or shutdown cannot leave them running.
+    tokio::task::spawn_blocking(move || {
+        if cancellation.is_cancelled() {
+            return Ok(());
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| PiLsmDbError::CompactorTask(error.to_string()))?;
+        let result = runtime.block_on(async {
+            let before = timeout(COMPACTOR_IO_GRACE, admin.read_compactions(None))
+                .await
+                .map_err(|_| PiLsmDbError::CompactionTimeout("reading initial job state"))??;
+            if cancellation.is_cancelled() {
+                return Ok(());
+            }
+            let run =
+                admin.run_compactor_with_options(cancellation.clone(), compactor_options(&options));
+            tokio::pin!(run);
+            let must_stop = tokio::select! {
+                result = &mut run => {
+                    result?;
+                    false
+                }
+                _ = tokio::time::sleep(options.run_for) => true,
+                _ = cancellation.cancelled() => true,
+            };
+            if must_stop {
+                cancellation.cancel();
+                timeout(COMPACTOR_IO_GRACE, &mut run).await.map_err(|_| {
+                    PiLsmDbError::CompactionTimeout("stopping the coordinator and worker")
+                })??;
+            }
 
-    compactor.stop().await?;
-    flatten_compactor_result(run_task.await)
+            let failures = failures.load(Ordering::Relaxed);
+            if failures != 0 {
+                return Err(PiLsmDbError::CompactionFilterFailures(failures));
+            }
+
+            let start = before.as_ref().map_or(0, |snapshot| snapshot.id());
+            let history = timeout(
+                COMPACTOR_IO_GRACE,
+                admin.list_compactions((Excluded(start), Unbounded)),
+            )
+            .await
+            .map_err(|_| PiLsmDbError::CompactionTimeout("checking job results"))??;
+            let mut seen_failed = HashSet::new();
+            if let Some(snapshot) = &before {
+                seen_failed.extend(
+                    snapshot
+                        .recent_compactions()
+                        .filter(|job| job.status() == CompactionStatus::Failed)
+                        .map(|job| job.id()),
+                );
+            }
+            let failed = history
+                .iter()
+                .flat_map(|snapshot| snapshot.recent_compactions())
+                .filter(|job| {
+                    job.status() == CompactionStatus::Failed && seen_failed.insert(job.id())
+                })
+                .count();
+            let pending = history.last().or(before.as_ref()).map_or(0, |snapshot| {
+                snapshot
+                    .recent_compactions()
+                    .filter(|job| {
+                        !matches!(
+                            job.status(),
+                            CompactionStatus::Completed | CompactionStatus::Failed
+                        )
+                    })
+                    .count()
+            });
+            if failed != 0 || pending != 0 {
+                return Err(PiLsmDbError::CompactionIncomplete { failed, pending });
+            }
+            Ok(())
+        });
+        runtime.shutdown_background();
+        result
+    })
+    .await
+    .map_err(|error| PiLsmDbError::CompactorTask(error.to_string()))?
 }
 
-fn compactor_options(options: PiLsmCompactorOptions) -> CompactorOptions {
+const COMPACTOR_IO_GRACE: Duration = Duration::from_millis(500);
+
+fn compactor_options(options: &PiLsmCompactorOptions) -> CompactorOptions {
     let min_compaction_sources = options.min_compaction_sources.max(2);
     let scheduler_options = SizeTieredCompactionSchedulerOptions {
         min_compaction_sources,
@@ -100,29 +196,63 @@ fn compactor_options(options: PiLsmCompactorOptions) -> CompactorOptions {
     };
     CompactorOptions {
         poll_interval: options.poll_interval,
+        commit_compacted_interval: options.poll_interval,
+        object_store_max_retries: Some(0),
+        worker: Some(CompactionWorkerOptions {
+            compactions_poll_interval: options.poll_interval,
+            object_store_max_retries: Some(0),
+            ..CompactionWorkerOptions::default()
+        }),
         scheduler_options: scheduler_options.into(),
         ..CompactorOptions::default()
-    }
-}
-
-fn flatten_compactor_result(
-    result: std::result::Result<std::result::Result<(), slatedb::Error>, tokio::task::JoinError>,
-) -> Result<()> {
-    match result {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(err)) => Err(err.into()),
-        Err(err) => Err(PiLsmDbError::CompactorTask(err.to_string())),
     }
 }
 
 #[derive(Debug, Error)]
 pub enum PiLsmDbError {
     #[error(transparent)]
-    Core(#[from] PiLsmError),
+    Core(PiLsmError),
     #[error(transparent)]
     Slate(#[from] slatedb::Error),
     #[error("compactor task failed: {0}")]
     CompactorTask(String),
+    #[error("compaction filter failed {0} times during this run")]
+    CompactionFilterFailures(u64),
+    #[error("compaction window ended with {failed} failed and {pending} unfinished jobs")]
+    CompactionIncomplete { failed: usize, pending: usize },
+    #[error("compaction timed out while {0}")]
+    CompactionTimeout(&'static str),
+    #[error("compaction poll interval must be greater than zero")]
+    ZeroCompactionPollInterval,
+    #[error("vacuum deadline exceeded")]
+    VacuumDeadline,
+}
+
+impl From<PiLsmError> for PiLsmDbError {
+    fn from(error: PiLsmError) -> Self {
+        match error {
+            PiLsmError::DeadlineExceeded => Self::VacuumDeadline,
+            error => Self::Core(error),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct PiLsmReadOptions {
+    pub stream_registry: StreamRegistry,
+    pub decode_limits: DecodeLimits,
+    pub max_reconstruct_bytes: u64,
+}
+
+impl PiLsmReadOptions {
+    pub fn new(stream_registry: StreamRegistry) -> Self {
+        let decode_limits = DecodeLimits::default();
+        Self {
+            stream_registry,
+            max_reconstruct_bytes: decode_limits.max_logical_len,
+            decode_limits,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -146,6 +276,14 @@ impl PiLsmOptions {
             disable_embedded_compactor: false,
         }
     }
+
+    pub fn read_options(&self) -> PiLsmReadOptions {
+        PiLsmReadOptions {
+            stream_registry: self.stream_registry.clone(),
+            decode_limits: self.decode_limits.clone(),
+            max_reconstruct_bytes: self.max_reconstruct_bytes,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -159,21 +297,99 @@ pub struct PiLsmDb {
     locks: Arc<KeyLocks>,
     counters: Arc<OperationCounters>,
     reconstruction_cache: Arc<ReconstructionCache>,
+    compaction_filter: Option<Arc<PiLsmCompactionFilterSupplier>>,
 }
 
-#[derive(Default)]
-struct KeyLocks {
-    locks: Mutex<HashMap<Vec<u8>, Arc<AsyncMutex<()>>>>,
+pub struct PiLsmReader {
+    inner: DbReader,
+    reconstructor: Reconstructor,
+    decode_limits: DecodeLimits,
+    max_reconstruct_bytes: u64,
 }
 
-impl KeyLocks {
-    fn lock_for(&self, key: &[u8]) -> Arc<AsyncMutex<()>> {
-        let mut locks = self.locks.lock().expect("key lock map poisoned");
-        locks
-            .entry(key.to_vec())
-            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-            .clone()
+impl PiLsmReader {
+    pub async fn open(
+        path: impl Into<ObjectStorePath>,
+        object_store: Arc<dyn ObjectStore>,
+        streams: StreamRegistry,
+    ) -> Result<Self> {
+        Self::open_with_options(
+            path,
+            object_store,
+            DbReaderMode::ManagedCheckpoint,
+            PiLsmReadOptions::new(streams),
+        )
+        .await
     }
+
+    pub async fn open_with_options(
+        path: impl Into<ObjectStorePath>,
+        object_store: Arc<dyn ObjectStore>,
+        mode: DbReaderMode,
+        options: PiLsmReadOptions,
+    ) -> Result<Self> {
+        let inner = DbReader::open(
+            path,
+            object_store,
+            mode,
+            DbReaderOptions {
+                object_store_max_retries: Some(2),
+                ..DbReaderOptions::default()
+            },
+        )
+        .await?;
+        Ok(Self {
+            inner,
+            reconstructor: Reconstructor::new(options.stream_registry),
+            decode_limits: options.decode_limits,
+            max_reconstruct_bytes: options.max_reconstruct_bytes,
+        })
+    }
+
+    pub async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        let Some(encoded) = self.inner.get(key).await? else {
+            return Ok(None);
+        };
+        let value = match ValueEnvelope::decode(&encoded, &self.decode_limits)? {
+            ValueEnvelope::Raw(bytes) => bytes,
+            ValueEnvelope::Plan(plan) => {
+                self.reconstructor
+                    .reconstruct_with_limit(&plan, self.max_reconstruct_bytes)
+                    .await?
+            }
+        };
+        Ok(Some(value))
+    }
+
+    pub async fn explain(&self, key: &[u8]) -> Result<Option<ExplainValue>> {
+        let Some(encoded) = self.inner.get(key).await? else {
+            return Ok(None);
+        };
+        let envelope = ValueEnvelope::decode(&encoded, &self.decode_limits)?;
+        Ok(Some(explain_envelope(&envelope, encoded.len())))
+    }
+
+    pub async fn metrics(&self) -> Result<PiLsmMetrics> {
+        let mut metrics = PiLsmMetrics::from_scan(PiLsmExplainIterator {
+            inner: self.inner.scan(..).await?,
+            decode_limits: self.decode_limits.clone(),
+        })
+        .await?;
+        metrics.finish();
+        Ok(metrics)
+    }
+
+    pub async fn close(&self) -> Result<()> {
+        Ok(self.inner.close().await?)
+    }
+}
+
+type KeyLocks = [AsyncMutex<()>; 256];
+
+#[derive(Clone, Copy)]
+struct SourceVersion {
+    seq: u64,
+    hash: [u8; 32],
 }
 
 #[derive(Default)]
@@ -183,8 +399,6 @@ struct OperationCounters {
     reconstruction_nanos: AtomicU64,
     vacuum_meaning_attempts_total: AtomicU64,
     vacuum_meaning_improvements_total: AtomicU64,
-    compaction_filter_errors_total: AtomicU64,
-    snapshot_protected_entries_total: AtomicU64,
     reconstruction_cache_bytes: AtomicU64,
     representation_entropy_excuses_total: AtomicU64,
 }
@@ -520,14 +734,24 @@ impl PiLsmDb {
     where
         P: Into<slatedb::object_store::path::Path>,
     {
+        if opts.disable_embedded_compactor {
+            return Self::open(path, object_store, opts).await;
+        }
+        let supplier = Arc::new(
+            (*supplier)
+                .clone()
+                .with_reader_options(&opts.read_options()),
+        );
         let path: ObjectStorePath = path.into();
         let compactor_builder = CompactorBuilder::new(path.clone(), object_store.clone())
-            .with_compaction_filter_supplier(supplier);
+            .with_compaction_filter_supplier(supplier.clone());
         let inner = Db::builder(path, object_store)
             .with_compactor_builder(compactor_builder)
             .build()
             .await?;
-        Ok(Self::from_db(inner, opts))
+        let mut db = Self::from_db(inner, opts);
+        db.compaction_filter = Some(supplier);
+        Ok(db)
     }
 
     pub fn from_db(inner: Db, opts: PiLsmOptions) -> Self {
@@ -535,16 +759,17 @@ impl PiLsmDb {
         let stream_prefix_bytes_indexed = opts.planner.stream_prefix_bytes_indexed();
         Self {
             inner,
-            planner: opts.planner,
+            planner: opts.planner.with_reconstructor(reconstructor.clone()),
             reconstructor,
             decode_limits: opts.decode_limits,
             max_reconstruct_bytes: opts.max_reconstruct_bytes,
             stream_prefix_bytes_indexed,
-            locks: Arc::new(KeyLocks::default()),
+            locks: Arc::new(std::array::from_fn(|_| AsyncMutex::new(()))),
             counters: Arc::new(OperationCounters::default()),
             reconstruction_cache: Arc::new(ReconstructionCache::new(
                 opts.reconstruction_cache_bytes,
             )),
+            compaction_filter: None,
         }
     }
 
@@ -569,6 +794,9 @@ impl PiLsmDb {
     {
         let key_bytes = key.as_ref().to_vec();
         let _guard = self.lock_key(&key_bytes).await;
+        if value.as_ref().len() as u64 > self.decode_limits.max_logical_len {
+            return Err(PiLsmError::DecodeLimitExceeded("raw_len").into());
+        }
         let envelope = if options.allow_immediate_plan {
             ValueEnvelope::Plan(self.plan_bytes(value.as_ref()).await?)
         } else {
@@ -578,7 +806,7 @@ impl PiLsmDb {
             ValueEnvelope::Raw(_) => WriteStorageClass::Raw,
             ValueEnvelope::Plan(_) => WriteStorageClass::Plan,
         };
-        let encoded = envelope.encode();
+        let encoded = envelope.encode_checked(&self.decode_limits, self.max_reconstruct_bytes)?;
         let physical_value_bytes = encoded.len();
         self.inner.put(key_bytes, encoded).await?;
         if options.await_durable {
@@ -686,13 +914,14 @@ impl PiLsmDb {
     }
 
     pub async fn metrics(&self) -> Result<PiLsmMetrics> {
-        let mut metrics = PiLsmMetrics::new();
-        let mut values = self.scan_explain(..).await?;
-        while let Some(kv) = values.next().await? {
-            metrics.observe(&kv.explain);
-        }
+        let mut metrics = PiLsmMetrics::from_scan(self.scan_explain(..).await?).await?;
         metrics.stream_prefix_bytes_indexed = self.stream_prefix_bytes_indexed;
         metrics.observe_counters(&self.counters);
+        if let Some(filter) = &self.compaction_filter {
+            let stats = filter.stats();
+            metrics.compaction_filter_errors_total = stats.errors;
+            metrics.snapshot_protected_entries_total = stats.snapshot_protected_entries;
+        }
         metrics.finish();
         Ok(metrics)
     }
@@ -711,36 +940,44 @@ impl PiLsmDb {
     where
         K: AsRef<[u8]> + Send,
     {
-        let key_bytes = key.as_ref().to_vec();
-        let Some((source_hash, logical_bytes, old_envelope_bytes)) = ({
-            let _guard = self.lock_key(&key_bytes).await;
-            let Some((source_hash, envelope, old_envelope_bytes)) =
-                self.read_current_envelope(&key_bytes).await?
-            else {
-                return Ok(PlanReport::missing());
-            };
+        self.plan_key_before(key.as_ref().to_vec(), opts, None)
+            .await
+    }
 
-            match envelope {
-                ValueEnvelope::Raw(bytes) => Some((source_hash, bytes, old_envelope_bytes)),
-                ValueEnvelope::Plan(plan) => {
-                    return Ok(PlanReport::already_planned(
-                        source_hash,
-                        old_envelope_bytes,
-                        plan.chunks.len(),
-                    ));
-                }
-            }
-        }) else {
+    async fn plan_key_before(
+        &self,
+        key_bytes: Vec<u8>,
+        opts: PlanOptions,
+        deadline: Option<Deadline>,
+    ) -> Result<PlanReport> {
+        let Some((source, envelope, old_envelope_bytes)) =
+            self.read_current_envelope(&key_bytes, deadline).await?
+        else {
             return Ok(PlanReport::missing());
         };
+        let logical_bytes = match envelope {
+            ValueEnvelope::Raw(bytes) => bytes,
+            ValueEnvelope::Plan(plan) => {
+                return Ok(PlanReport::already_planned(
+                    source.hash,
+                    old_envelope_bytes,
+                    plan.chunks.len(),
+                ));
+            }
+        };
 
-        let plan = match self.plan_bytes_with_options(&logical_bytes, opts).await {
+        let plan = match before_deadline(
+            deadline,
+            self.plan_bytes_with_options(&logical_bytes, opts, deadline),
+        )
+        .await?
+        {
             Ok(plan) => plan,
             Err(PiLsmError::PlanningFailed(_)) => {
                 self.counters.increment_entropy_excuses();
                 return Ok(PlanReport {
                     status: RewriteStatus::SkippedPlanningFailed,
-                    source_envelope_hash: Some(source_hash),
+                    source_envelope_hash: Some(source.hash),
                     old_envelope_bytes: Some(old_envelope_bytes),
                     new_envelope_bytes: None,
                     old_chunk_count: None,
@@ -750,16 +987,18 @@ impl PiLsmDb {
             Err(err) => return Err(err.into()),
         };
         let new_chunk_count = plan.chunks.len();
-        let encoded_plan = ValueEnvelope::Plan(plan).encode();
+        let encoded_plan =
+            ValueEnvelope::Plan(plan).encode_before(deadline.map(Deadline::into_std))?;
 
         let report = self
             .write_if_source_unchanged(
                 key_bytes,
-                source_hash,
+                source,
                 encoded_plan,
+                deadline,
                 PlanReport {
                     status: RewriteStatus::Rewritten,
-                    source_envelope_hash: Some(source_hash),
+                    source_envelope_hash: Some(source.hash),
                     old_envelope_bytes: Some(old_envelope_bytes),
                     new_envelope_bytes: None,
                     old_chunk_count: None,
@@ -779,39 +1018,58 @@ impl PiLsmDb {
         K: AsRef<[u8]> + Send,
         O: Into<VacuumOptions>,
     {
+        self.vacuum_meaning_before(key, options, None).await
+    }
+
+    pub async fn vacuum_meaning_before<K, O>(
+        &self,
+        key: K,
+        options: O,
+        deadline: Option<Deadline>,
+    ) -> Result<VacuumReport>
+    where
+        K: AsRef<[u8]> + Send,
+        O: Into<VacuumOptions>,
+    {
         let options = options.into();
         self.counters.increment_vacuum_attempts();
         let key_bytes = key.as_ref().to_vec();
-        let Some((source_hash, envelope, old_encoded_len)) = ({
-            let _guard = self.lock_key(&key_bytes).await;
-            self.read_current_envelope(&key_bytes).await?
-        }) else {
+        let Some((source, envelope, old_encoded_len)) =
+            self.read_current_envelope(&key_bytes, deadline).await?
+        else {
             return Ok(PlanReport::missing());
         };
 
         let ValueEnvelope::Plan(old_plan) = envelope else {
-            return self.plan_key(key_bytes, options.plan_options).await;
+            return self
+                .plan_key_before(key_bytes, options.plan_options, deadline)
+                .await;
         };
 
         let old_chunk_count = old_plan.chunks.len();
-        let logical_bytes = self
-            .reconstruct_plan(
+        let logical_bytes = before_deadline(
+            deadline,
+            self.reconstruct_plan(
                 &old_plan,
                 options
                     .max_reconstruct_bytes
                     .unwrap_or(self.max_reconstruct_bytes),
-            )
-            .await?;
-        let new_plan = match self
-            .plan_bytes_with_options(&logical_bytes, options.plan_options)
-            .await
+                deadline,
+            ),
+        )
+        .await??;
+        let new_plan = match before_deadline(
+            deadline,
+            self.plan_bytes_with_options(&logical_bytes, options.plan_options, deadline),
+        )
+        .await?
         {
             Ok(plan) => plan,
             Err(PiLsmError::PlanningFailed(_)) => {
                 self.counters.increment_entropy_excuses();
                 return Ok(PlanReport {
                     status: RewriteStatus::SkippedPlanningFailed,
-                    source_envelope_hash: Some(source_hash),
+                    source_envelope_hash: Some(source.hash),
                     old_envelope_bytes: Some(old_encoded_len),
                     new_envelope_bytes: None,
                     old_chunk_count: Some(old_chunk_count),
@@ -821,7 +1079,8 @@ impl PiLsmDb {
             Err(err) => return Err(err.into()),
         };
         let new_chunk_count = new_plan.chunks.len();
-        let encoded_plan = ValueEnvelope::Plan(new_plan).encode();
+        let encoded_plan =
+            ValueEnvelope::Plan(new_plan).encode_before(deadline.map(Deadline::into_std))?;
         if !plan_improved(
             old_encoded_len,
             old_chunk_count,
@@ -830,7 +1089,7 @@ impl PiLsmDb {
         ) {
             return Ok(PlanReport {
                 status: RewriteStatus::SkippedNotImproved,
-                source_envelope_hash: Some(source_hash),
+                source_envelope_hash: Some(source.hash),
                 old_envelope_bytes: Some(old_encoded_len),
                 new_envelope_bytes: Some(encoded_plan.len()),
                 old_chunk_count: Some(old_chunk_count),
@@ -841,11 +1100,12 @@ impl PiLsmDb {
         let report = self
             .write_if_source_unchanged(
                 key_bytes,
-                source_hash,
+                source,
                 encoded_plan,
+                deadline,
                 PlanReport {
                     status: RewriteStatus::Rewritten,
-                    source_envelope_hash: Some(source_hash),
+                    source_envelope_hash: Some(source.hash),
                     old_envelope_bytes: Some(old_encoded_len),
                     new_envelope_bytes: None,
                     old_chunk_count: Some(old_chunk_count),
@@ -864,14 +1124,31 @@ impl PiLsmDb {
         K: AsRef<[u8]> + Send,
         O: Into<VacuumOptions>,
     {
+        self.replan_key_if(key, options, |_| true).await
+    }
+
+    pub async fn replan_key_if<K, O>(
+        &self,
+        key: K,
+        options: O,
+        matches_source: impl FnOnce(&ValueEnvelope) -> bool + Send,
+    ) -> Result<PlanReport>
+    where
+        K: AsRef<[u8]> + Send,
+        O: Into<VacuumOptions>,
+    {
         let options = options.into();
         let key_bytes = key.as_ref().to_vec();
-        let Some((source_hash, envelope, old_encoded_len)) = ({
-            let _guard = self.lock_key(&key_bytes).await;
-            self.read_current_envelope(&key_bytes).await?
-        }) else {
+        let Some((source, envelope, old_encoded_len)) =
+            self.read_current_envelope(&key_bytes, None).await?
+        else {
             return Ok(PlanReport::missing());
         };
+        if !matches_source(&envelope) {
+            let mut report = PlanReport::missing();
+            report.status = RewriteStatus::SkippedStaleSource;
+            return Ok(report);
+        }
 
         let (logical_bytes, old_chunk_count) = match envelope {
             ValueEnvelope::Raw(bytes) => (bytes, None),
@@ -883,6 +1160,7 @@ impl PiLsmDb {
                         options
                             .max_reconstruct_bytes
                             .unwrap_or(self.max_reconstruct_bytes),
+                        None,
                     )
                     .await?;
                 (logical, Some(chunk_count))
@@ -890,7 +1168,7 @@ impl PiLsmDb {
         };
 
         let new_plan = match self
-            .plan_bytes_with_options(&logical_bytes, options.plan_options)
+            .plan_bytes_with_options(&logical_bytes, options.plan_options, None)
             .await
         {
             Ok(plan) => plan,
@@ -898,7 +1176,7 @@ impl PiLsmDb {
                 self.counters.increment_entropy_excuses();
                 return Ok(PlanReport {
                     status: RewriteStatus::SkippedPlanningFailed,
-                    source_envelope_hash: Some(source_hash),
+                    source_envelope_hash: Some(source.hash),
                     old_envelope_bytes: Some(old_encoded_len),
                     new_envelope_bytes: None,
                     old_chunk_count,
@@ -909,10 +1187,10 @@ impl PiLsmDb {
         };
         let new_chunk_count = new_plan.chunks.len();
         let encoded_plan = ValueEnvelope::Plan(new_plan).encode();
-        if encoded_plan.len() == old_encoded_len && envelope_hash(&encoded_plan) == source_hash {
+        if encoded_plan.len() == old_encoded_len && envelope_hash(&encoded_plan) == source.hash {
             return Ok(PlanReport {
                 status: RewriteStatus::SkippedNotImproved,
-                source_envelope_hash: Some(source_hash),
+                source_envelope_hash: Some(source.hash),
                 old_envelope_bytes: Some(old_encoded_len),
                 new_envelope_bytes: Some(encoded_plan.len()),
                 old_chunk_count,
@@ -922,11 +1200,12 @@ impl PiLsmDb {
 
         self.write_if_source_unchanged(
             key_bytes,
-            source_hash,
+            source,
             encoded_plan,
+            None,
             PlanReport {
                 status: RewriteStatus::Rewritten,
-                source_envelope_hash: Some(source_hash),
+                source_envelope_hash: Some(source.hash),
                 old_envelope_bytes: Some(old_encoded_len),
                 new_envelope_bytes: None,
                 old_chunk_count,
@@ -943,7 +1222,10 @@ impl PiLsmDb {
     ) -> CoreResult<Bytes> {
         match envelope {
             ValueEnvelope::Raw(bytes) => Ok(bytes),
-            ValueEnvelope::Plan(plan) => self.reconstruct_plan(&plan, max_reconstruct_bytes).await,
+            ValueEnvelope::Plan(plan) => {
+                self.reconstruct_plan(&plan, max_reconstruct_bytes, None)
+                    .await
+            }
         }
     }
 
@@ -958,9 +1240,13 @@ impl PiLsmDb {
         &self,
         bytes: &[u8],
         options: PlanOptions,
+        deadline: Option<Deadline>,
     ) -> CoreResult<pilsmer_core::ReconstructionPlan> {
         let start = Instant::now();
-        let result = self.planner.plan_with_options(bytes, options).await;
+        let result = self
+            .planner
+            .plan_before(bytes, &options, deadline.map(Deadline::into_std))
+            .await;
         self.counters.add_planner_duration(start.elapsed());
         result
     }
@@ -969,6 +1255,7 @@ impl PiLsmDb {
         &self,
         plan: &pilsmer_core::ReconstructionPlan,
         max_reconstruct_bytes: u64,
+        deadline: Option<Deadline>,
     ) -> CoreResult<Bytes> {
         let start = Instant::now();
         if plan.logical_len > max_reconstruct_bytes {
@@ -980,7 +1267,11 @@ impl PiLsmDb {
         }
         let result = self
             .reconstructor
-            .reconstruct_with_limit(plan, max_reconstruct_bytes)
+            .reconstruct_before(
+                plan,
+                max_reconstruct_bytes,
+                deadline.map(Deadline::into_std),
+            )
             .await;
         self.counters.add_reconstruction_duration(start.elapsed());
         if let Ok(value) = &result {
@@ -993,50 +1284,121 @@ impl PiLsmDb {
     async fn read_current_envelope(
         &self,
         key: &[u8],
-    ) -> Result<Option<([u8; 32], ValueEnvelope, usize)>> {
-        let Some(encoded) = self.inner.get(key.to_vec()).await? else {
-            return Ok(None);
-        };
-        let source_hash = envelope_hash(&encoded);
-        let old_envelope_bytes = encoded.len();
-        let envelope = ValueEnvelope::decode(&encoded, &self.decode_limits)?;
-        Ok(Some((source_hash, envelope, old_envelope_bytes)))
+        deadline: Option<Deadline>,
+    ) -> Result<Option<(SourceVersion, ValueEnvelope, usize)>> {
+        before_deadline(deadline, async {
+            let _guard = self.lock_key(key).await;
+            let Some(current) = self.inner.get_key_value(key).await? else {
+                return Ok(None);
+            };
+            let source = SourceVersion {
+                seq: current.seq,
+                hash: envelope_hash(&current.value),
+            };
+            let envelope = ValueEnvelope::decode_before(
+                &current.value,
+                &self.decode_limits,
+                deadline.map(Deadline::into_std),
+            )?;
+            Ok(Some((source, envelope, current.value.len())))
+        })
+        .await?
     }
 
     async fn write_if_source_unchanged(
         &self,
         key: Vec<u8>,
-        source_hash: [u8; 32],
+        source: SourceVersion,
         encoded_plan: Vec<u8>,
+        deadline: Option<Deadline>,
         mut report: PlanReport,
     ) -> Result<PlanReport> {
-        let _guard = self.lock_key(&key).await;
-        let Some(current) = self.inner.get(key.clone()).await? else {
+        let _guard = before_deadline(deadline, self.lock_key(&key)).await?;
+        let transaction = self.inner.begin(IsolationLevel::SerializableSnapshot)?;
+        let Some(current) = before_deadline(deadline, transaction.get_key_value(&key)).await??
+        else {
             return Ok(PlanReport::missing());
         };
-        if envelope_hash(&current) != source_hash {
+        if current.seq != source.seq || envelope_hash(&current.value) != source.hash {
             report.status = RewriteStatus::SkippedStaleSource;
             report.new_envelope_bytes = None;
             return Ok(report);
         }
-
+        if let ValueEnvelope::Plan(plan) = ValueEnvelope::decode_before(
+            &encoded_plan,
+            &self.decode_limits,
+            deadline.map(Deadline::into_std),
+        )? {
+            if plan.logical_len > self.max_reconstruct_bytes {
+                return Err(PiLsmError::DecodeLimitExceeded("max_reconstruct_bytes").into());
+            }
+        }
+        check_deadline(deadline)?;
+        let put_options = slatedb::config::PutOptions {
+            ttl: current.expire_ts.map_or(Ttl::NoExpiry, Ttl::ExpireAtMillis),
+        };
         report.new_envelope_bytes = Some(encoded_plan.len());
-        self.inner.put(key, encoded_plan).await?;
+        transaction.put_with_options(key, encoded_plan, &put_options)?;
+        match transaction.commit().await {
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::Transaction => {
+                report.status = RewriteStatus::SkippedStaleSource;
+                report.new_envelope_bytes = None;
+            }
+            Err(error) => return Err(error.into()),
+        }
         Ok(report)
     }
 
-    async fn lock_key(&self, key: &[u8]) -> OwnedMutexGuard<()> {
-        self.locks.lock_for(key).lock_owned().await
+    async fn lock_key(&self, key: &[u8]) -> MutexGuard<'_, ()> {
+        let mut hash = DefaultHasher::new();
+        hash.write(key);
+        self.locks[hash.finish() as usize % self.locks.len()]
+            .lock()
+            .await
     }
+}
+
+fn check_deadline(deadline: Option<Deadline>) -> Result<()> {
+    if deadline.is_some_and(|deadline| Deadline::now() >= deadline) {
+        return Err(PiLsmDbError::VacuumDeadline);
+    }
+    Ok(())
+}
+
+async fn before_deadline<T>(
+    deadline: Option<Deadline>,
+    operation: impl std::future::Future<Output = T>,
+) -> Result<T> {
+    let Some(deadline) = deadline else {
+        return Ok(operation.await);
+    };
+    check_deadline(Some(deadline))?;
+    let value = timeout_at(deadline, operation)
+        .await
+        .map_err(|_| PiLsmDbError::VacuumDeadline)?;
+    check_deadline(Some(deadline))?;
+    Ok(value)
 }
 
 impl PiLsmEnvelopeIterator {
     pub async fn next(&mut self) -> Result<Option<PiLsmEnvelopeKeyValue>> {
+        self.next_before(None).await
+    }
+
+    pub async fn next_before(
+        &mut self,
+        deadline: Option<Deadline>,
+    ) -> Result<Option<PiLsmEnvelopeKeyValue>> {
         let Some(kv) = self.inner.next().await? else {
             return Ok(None);
         };
         let physical_value_bytes = kv.value.len();
-        let envelope = ValueEnvelope::decode(&kv.value, &self.decode_limits)?;
+        let envelope = ValueEnvelope::decode_before(
+            &kv.value,
+            &self.decode_limits,
+            deadline.map(Deadline::into_std),
+        )?;
         Ok(Some(PiLsmEnvelopeKeyValue {
             key: kv.key,
             envelope,
@@ -1122,6 +1484,14 @@ impl PlanReport {
 }
 
 impl PiLsmMetrics {
+    async fn from_scan(mut values: PiLsmExplainIterator) -> Result<Self> {
+        let mut metrics = Self::new();
+        while let Some(kv) = values.next().await? {
+            metrics.observe(&kv.explain);
+        }
+        Ok(metrics)
+    }
+
     fn new() -> Self {
         Self {
             philosophical_compression_ratio: PhilosophicalCompressionRatio::Undefined,
@@ -1167,10 +1537,6 @@ impl PiLsmMetrics {
         self.planner_seconds = nanos_to_seconds(counters.load(&counters.planner_nanos));
         self.reconstruction_seconds =
             nanos_to_seconds(counters.load(&counters.reconstruction_nanos));
-        self.compaction_filter_errors_total =
-            counters.load(&counters.compaction_filter_errors_total);
-        self.snapshot_protected_entries_total =
-            counters.load(&counters.snapshot_protected_entries_total);
         self.vacuum_meaning_attempts_total = counters.load(&counters.vacuum_meaning_attempts_total);
         self.vacuum_meaning_improvements_total =
             counters.load(&counters.vacuum_meaning_improvements_total);
@@ -1259,6 +1625,7 @@ mod tests {
         ByteStream, PlanOptions, PrefixByteStream, StorageClass, StreamId, StreamIndex,
         StreamIndexOptions,
     };
+    use slatedb::config::WriteOptions;
     use slatedb::object_store::memory::InMemory;
 
     use super::*;
@@ -1267,18 +1634,20 @@ mod tests {
         demo_db_with_reconstruct_options(prefix, 64 * 1024 * 1024, 0).await
     }
 
-    async fn demo_db_with_reconstruct_limit(
-        prefix: &'static [u8],
-        max_reconstruct_bytes: u64,
-    ) -> PiLsmDb {
-        demo_db_with_reconstruct_options(prefix, max_reconstruct_bytes, 0).await
-    }
-
     async fn demo_db_with_reconstruct_options(
         prefix: &'static [u8],
         max_reconstruct_bytes: u64,
         reconstruction_cache_bytes: u64,
     ) -> PiLsmDb {
+        let mut opts = demo_options(prefix).await;
+        opts.max_reconstruct_bytes = max_reconstruct_bytes;
+        opts.reconstruction_cache_bytes = reconstruction_cache_bytes;
+        PiLsmDb::open("pilsmer-test", Arc::new(InMemory::new()), opts)
+            .await
+            .unwrap()
+    }
+
+    async fn demo_options(prefix: &'static [u8]) -> PiLsmOptions {
         let stream: Arc<dyn ByteStream> = Arc::new(PrefixByteStream::new(
             StreamId::PiHexFractionPrefixV1 {
                 digest: [9_u8; 32],
@@ -1310,12 +1679,86 @@ mod tests {
                 ..PlanOptions::default()
             },
         );
-        let mut opts = PiLsmOptions::new(registry, planner);
-        opts.max_reconstruct_bytes = max_reconstruct_bytes;
-        opts.reconstruction_cache_bytes = reconstruction_cache_bytes;
-        PiLsmDb::open("pilsmer-test", Arc::new(InMemory::new()), opts)
+        PiLsmOptions::new(registry, planner)
+    }
+
+    #[tokio::test]
+    async fn concurrent_write_survives_rewrite_through_another_wrapper() {
+        use std::sync::mpsc;
+
+        let (driver_ready, write_driver) = mpsc::channel();
+        let (stop_driver, stopped) = tokio::sync::oneshot::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            driver_ready.send(runtime.handle().clone()).unwrap();
+            runtime.block_on(async {
+                let _ = stopped.await;
+            });
+        });
+        let write_driver = write_driver.recv().unwrap();
+        let inner = Db::builder("rewrite-race", Arc::new(InMemory::new()))
+            .with_settings(Settings {
+                compactor_options: None,
+                ..Settings::default()
+            })
+            .with_write_runtime(write_driver.clone())
+            .build()
             .await
-            .unwrap()
+            .unwrap();
+        let options = demo_options(b"abc").await;
+        let first = PiLsmDb::from_db(inner.clone(), options.clone());
+        let second = PiLsmDb::from_db(inner, options);
+        first.put(b"k", b"a").await.unwrap();
+
+        // Queue the concurrent put and the rewrite before the writer publishes
+        // either one, so the rewrite's source check still sees the old value.
+        let (resume, paused) = mpsc::channel::<()>();
+        let (acknowledge, acknowledged) = mpsc::channel();
+        write_driver.spawn(async move {
+            acknowledge.send(()).unwrap();
+            let _ = paused.recv();
+        });
+        acknowledged.recv().unwrap();
+        let put = second.put(b"k", b"b");
+        tokio::pin!(put);
+        assert!(timeout(Duration::from_millis(25), &mut put).await.is_err());
+        let rewrite = first.plan_key(b"k", PlanOptions::default());
+        tokio::pin!(rewrite);
+        assert!(timeout(Duration::from_millis(25), &mut rewrite)
+            .await
+            .is_err());
+        resume.send(()).unwrap();
+
+        put.await.unwrap();
+        assert_eq!(
+            rewrite.await.unwrap().status,
+            RewriteStatus::SkippedStaleSource
+        );
+        assert_eq!(
+            first.get(b"k").await.unwrap(),
+            Some(Bytes::from_static(b"b"))
+        );
+        first.close().await.unwrap();
+        stop_driver.send(()).unwrap();
+        thread.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn planning_with_a_missing_reader_stream_preserves_the_raw_value() {
+        let mut options = demo_options(b"abc").await;
+        options.stream_registry = StreamRegistry::new();
+        let db = PiLsmDb::open("missing-reader-stream", Arc::new(InMemory::new()), options)
+            .await
+            .unwrap();
+        db.put(b"k", b"ab").await.unwrap();
+        assert!(matches!(
+            db.plan_key(b"k", PlanOptions::default()).await,
+            Err(PiLsmDbError::Core(PiLsmError::MissingStream))
+        ));
+        assert_eq!(db.get(b"k").await.unwrap(), Some(Bytes::from_static(b"ab")));
     }
 
     #[tokio::test]
@@ -1459,10 +1902,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_unreadable_writes_without_replacing_the_value() {
+        let mut db = demo_db(b"abcdef").await;
+        db.decode_limits.max_logical_len = 2;
+        db.max_reconstruct_bytes = 1;
+        db.put(b"k", b"ab").await.unwrap();
+
+        assert!(matches!(
+            db.put(b"k", b"abc").await,
+            Err(PiLsmDbError::Core(PiLsmError::DecodeLimitExceeded(
+                "raw_len"
+            )))
+        ));
+        assert!(matches!(
+            db.plan_key(b"k", PlanOptions::default()).await,
+            Err(PiLsmDbError::Core(PiLsmError::DecodeLimitExceeded(
+                "max_reconstruct_bytes"
+            )))
+        ));
+        assert_eq!(db.get(b"k").await.unwrap(), Some(Bytes::from_static(b"ab")));
+    }
+
+    #[tokio::test]
+    async fn planning_preserves_absolute_expiration() {
+        let db = demo_db(b"abcdef").await;
+        let expires = i64::MAX;
+        let raw = ValueEnvelope::Raw(Bytes::from_static(b"abc")).encode();
+        db.inner
+            .put_with_options(
+                b"k",
+                raw,
+                &slatedb::config::PutOptions {
+                    ttl: Ttl::ExpireAtMillis(expires),
+                },
+                &WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        let report = db.plan_key(b"k", PlanOptions::default()).await.unwrap();
+        assert_eq!(report.status, RewriteStatus::Rewritten);
+        assert_eq!(
+            db.inner
+                .get_key_value(b"k")
+                .await
+                .unwrap()
+                .unwrap()
+                .expire_ts,
+            Some(expires)
+        );
+    }
+
+    #[tokio::test]
     async fn reconstruction_limits_apply_to_get_and_scan() {
-        let db = demo_db_with_reconstruct_limit(b"abcdef", 2).await;
+        let mut db = demo_db(b"abcdef").await;
         db.put(b"a", b"abc").await.unwrap();
         db.plan_key(b"a", PlanOptions::default()).await.unwrap();
+        db.max_reconstruct_bytes = 2;
 
         assert!(matches!(
             db.get(b"a").await,

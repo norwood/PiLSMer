@@ -10,6 +10,8 @@ use slatedb::{
     CompactionJobContext, RowEntry, ValueDeletable,
 };
 
+use crate::PiLsmReadOptions;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompactionMode {
     Disabled,
@@ -20,9 +22,9 @@ pub enum CompactionMode {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PiLsmCompactionFilterStats {
-    pub raw_values_converted: u64,
-    pub raw_bytes_converted: u64,
-    pub plans_improved: u64,
+    pub raw_value_rewrites_proposed: u64,
+    pub raw_bytes_proposed_for_rewrite: u64,
+    pub plan_rewrites_proposed: u64,
     pub plans_kept: u64,
     pub raw_values_kept_after_planning_failure: u64,
     pub corrupt_or_unknown_kept: u64,
@@ -33,9 +35,9 @@ pub struct PiLsmCompactionFilterStats {
 
 #[derive(Default)]
 struct SharedCompactionFilterStats {
-    raw_values_converted: AtomicU64,
-    raw_bytes_converted: AtomicU64,
-    plans_improved: AtomicU64,
+    raw_value_rewrites_proposed: AtomicU64,
+    raw_bytes_proposed_for_rewrite: AtomicU64,
+    plan_rewrites_proposed: AtomicU64,
     plans_kept: AtomicU64,
     raw_values_kept_after_planning_failure: AtomicU64,
     corrupt_or_unknown_kept: AtomicU64,
@@ -47,9 +49,9 @@ struct SharedCompactionFilterStats {
 impl SharedCompactionFilterStats {
     fn snapshot(&self) -> PiLsmCompactionFilterStats {
         PiLsmCompactionFilterStats {
-            raw_values_converted: self.load(&self.raw_values_converted),
-            raw_bytes_converted: self.load(&self.raw_bytes_converted),
-            plans_improved: self.load(&self.plans_improved),
+            raw_value_rewrites_proposed: self.load(&self.raw_value_rewrites_proposed),
+            raw_bytes_proposed_for_rewrite: self.load(&self.raw_bytes_proposed_for_rewrite),
+            plan_rewrites_proposed: self.load(&self.plan_rewrites_proposed),
             plans_kept: self.load(&self.plans_kept),
             raw_values_kept_after_planning_failure: self
                 .load(&self.raw_values_kept_after_planning_failure),
@@ -84,18 +86,22 @@ pub struct PiLsmCompactionFilterSupplier {
     strict_envelopes: bool,
     snapshot_safe_filtering: bool,
     stats: Arc<SharedCompactionFilterStats>,
+    run_errors: Option<Arc<AtomicU64>>,
+    max_reconstruct_bytes: u64,
 }
 
 impl PiLsmCompactionFilterSupplier {
     pub fn new(planner: Planner, reconstructor: Reconstructor) -> Self {
         Self {
-            planner,
+            planner: planner.with_reconstructor(reconstructor.clone()),
             reconstructor,
             decode_limits: DecodeLimits::default(),
             mode: CompactionMode::Normal,
             strict_envelopes: false,
             snapshot_safe_filtering: true,
             stats: Arc::new(SharedCompactionFilterStats::default()),
+            run_errors: None,
+            max_reconstruct_bytes: DecodeLimits::default().max_logical_len,
         }
     }
 
@@ -122,6 +128,28 @@ impl PiLsmCompactionFilterSupplier {
     pub fn stats(&self) -> PiLsmCompactionFilterStats {
         self.stats.snapshot()
     }
+
+    pub(crate) fn track_run(&self) -> (Self, Arc<AtomicU64>) {
+        let mut supplier = self.clone();
+        let errors = Arc::new(AtomicU64::new(0));
+        supplier.run_errors = Some(errors.clone());
+        (supplier, errors)
+    }
+
+    pub(crate) fn with_reader_options(mut self, options: &PiLsmReadOptions) -> Self {
+        self.reconstructor = Reconstructor::new(options.stream_registry.clone());
+        self.planner = self.planner.with_reconstructor(self.reconstructor.clone());
+        let limits = &options.decode_limits;
+        let filter = &mut self.decode_limits;
+        filter.max_logical_len = filter.max_logical_len.min(limits.max_logical_len);
+        filter.max_chunk_count = filter.max_chunk_count.min(limits.max_chunk_count);
+        filter.max_encoded_plan_len = filter.max_encoded_plan_len.min(limits.max_encoded_plan_len);
+        filter.max_offset = filter.max_offset.min(limits.max_offset);
+        filter.max_chunk_len = filter.max_chunk_len.min(limits.max_chunk_len);
+        filter.max_streams_per_plan = filter.max_streams_per_plan.min(limits.max_streams_per_plan);
+        self.max_reconstruct_bytes = options.max_reconstruct_bytes;
+        self
+    }
 }
 
 #[async_trait::async_trait]
@@ -140,6 +168,8 @@ impl CompactionFilterSupplier for PiLsmCompactionFilterSupplier {
             context: context.clone(),
             stats: PiLsmCompactionFilterStats::default(),
             shared_stats: self.stats.clone(),
+            run_errors: self.run_errors.clone(),
+            max_reconstruct_bytes: self.max_reconstruct_bytes,
         }))
     }
 }
@@ -154,6 +184,8 @@ struct PiLsmCompactionFilter {
     context: CompactionJobContext,
     stats: PiLsmCompactionFilterStats,
     shared_stats: Arc<SharedCompactionFilterStats>,
+    run_errors: Option<Arc<AtomicU64>>,
+    max_reconstruct_bytes: u64,
 }
 
 #[async_trait::async_trait]
@@ -167,6 +199,9 @@ impl CompactionFilter for PiLsmCompactionFilter {
             Err(err) => {
                 self.stats.errors += 1;
                 self.shared_stats.increment(&self.shared_stats.errors);
+                if let Some(errors) = &self.run_errors {
+                    self.shared_stats.increment(errors);
+                }
                 Err(filter_error(err))
             }
         }
@@ -225,9 +260,20 @@ impl PiLsmCompactionFilter {
     }
 
     async fn plan_raw(&mut self, raw: Bytes) -> Result<CompactionFilterDecision, PiLsmError> {
-        let plan = match self.planner.plan(&raw).await {
-            Ok(plan) => plan,
-            Err(PiLsmError::PlanningFailed(_)) if self.mode == CompactionMode::Normal => {
+        let plan = if self.mode == CompactionMode::ForceRawToPlan {
+            self.planner.plan_pure(&raw).await
+        } else {
+            self.planner.plan(&raw).await
+        };
+        let planned = plan.and_then(|plan| {
+            ValueEnvelope::Plan(plan)
+                .encode_checked(&self.decode_limits, self.max_reconstruct_bytes)
+        });
+        let encoded = match planned {
+            Ok(encoded) => encoded,
+            Err(PiLsmError::PlanningFailed(_) | PiLsmError::DecodeLimitExceeded(_))
+                if self.mode != CompactionMode::ForceRawToPlan =>
+            {
                 self.stats.raw_values_kept_after_planning_failure += 1;
                 self.shared_stats
                     .increment(&self.shared_stats.raw_values_kept_after_planning_failure);
@@ -236,14 +282,16 @@ impl PiLsmCompactionFilter {
             Err(err) => return Err(err),
         };
 
-        self.stats.raw_values_converted += 1;
-        self.stats.raw_bytes_converted += raw.len() as u64;
+        self.stats.raw_value_rewrites_proposed += 1;
+        self.stats.raw_bytes_proposed_for_rewrite += raw.len() as u64;
         self.shared_stats
-            .increment(&self.shared_stats.raw_values_converted);
-        self.shared_stats
-            .add(&self.shared_stats.raw_bytes_converted, raw.len() as u64);
+            .increment(&self.shared_stats.raw_value_rewrites_proposed);
+        self.shared_stats.add(
+            &self.shared_stats.raw_bytes_proposed_for_rewrite,
+            raw.len() as u64,
+        );
         Ok(CompactionFilterDecision::Modify(ValueDeletable::Value(
-            ValueEnvelope::Plan(plan).encode().into(),
+            encoded.into(),
         )))
     }
 
@@ -253,21 +301,23 @@ impl PiLsmCompactionFilter {
     ) -> Result<CompactionFilterDecision, PiLsmError> {
         let old_envelope = ValueEnvelope::Plan(old_plan.clone()).encode();
         let logical = self.reconstructor.reconstruct(&old_plan).await?;
-        let new_plan = match self.planner.plan(&logical).await {
-            Ok(plan) => plan,
-            Err(PiLsmError::PlanningFailed(_)) => {
+        let planned = self.planner.plan(&logical).await.and_then(|plan| {
+            ValueEnvelope::Plan(plan)
+                .encode_checked(&self.decode_limits, self.max_reconstruct_bytes)
+        });
+        let new_envelope = match planned {
+            Ok(encoded) => encoded,
+            Err(PiLsmError::PlanningFailed(_) | PiLsmError::DecodeLimitExceeded(_)) => {
                 self.stats.plans_kept += 1;
                 self.shared_stats.increment(&self.shared_stats.plans_kept);
                 return Ok(CompactionFilterDecision::Keep);
             }
             Err(err) => return Err(err),
         };
-        let new_envelope = ValueEnvelope::Plan(new_plan).encode();
-
         if plan_score(&new_envelope) < plan_score(&old_envelope) {
-            self.stats.plans_improved += 1;
+            self.stats.plan_rewrites_proposed += 1;
             self.shared_stats
-                .increment(&self.shared_stats.plans_improved);
+                .increment(&self.shared_stats.plan_rewrites_proposed);
             Ok(CompactionFilterDecision::Modify(ValueDeletable::Value(
                 new_envelope.into(),
             )))
@@ -381,6 +431,8 @@ mod tests {
             context,
             stats: PiLsmCompactionFilterStats::default(),
             shared_stats: Arc::new(SharedCompactionFilterStats::default()),
+            run_errors: None,
+            max_reconstruct_bytes: DecodeLimits::default().max_logical_len,
         }
     }
 
@@ -400,8 +452,8 @@ mod tests {
         let CompactionFilterDecision::Modify(ValueDeletable::Value(bytes)) = decision else {
             panic!("expected modified value");
         };
-        assert_eq!(filter.stats.raw_values_converted, 1);
-        assert_eq!(filter.stats.raw_bytes_converted, 3);
+        assert_eq!(filter.stats.raw_value_rewrites_proposed, 1);
+        assert_eq!(filter.stats.raw_bytes_proposed_for_rewrite, 3);
         assert!(matches!(
             ValueEnvelope::decode(&bytes, &DecodeLimits::default()).unwrap(),
             ValueEnvelope::Plan(_)
@@ -474,7 +526,7 @@ mod tests {
         let CompactionFilterDecision::Modify(ValueDeletable::Value(new_encoded)) = decision else {
             panic!("expected improved plan");
         };
-        assert_eq!(filter.stats.plans_improved, 1);
+        assert_eq!(filter.stats.plan_rewrites_proposed, 1);
         assert!(new_encoded.len() < old_encoded.len());
 
         let old_explain = explain_envelope(&ValueEnvelope::Plan(old_plan), old_encoded.len());
@@ -484,8 +536,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn normal_filter_keeps_raw_on_planning_failure() {
-        let mut filter = filter_for(b"abc", CompactionMode::Normal, true, false).await;
+    async fn normal_and_vacuum_filters_keep_unplannable_raw_values() {
         let raw = ValueEnvelope::Raw(Bytes::from_static(b"z")).encode();
         let entry = RowEntry {
             key: Bytes::from_static(b"k"),
@@ -495,16 +546,18 @@ mod tests {
             expire_ts: None,
         };
 
-        let decision = filter.filter(&entry).await.unwrap();
-        assert_eq!(decision, CompactionFilterDecision::Keep);
-        assert_eq!(filter.stats.raw_values_kept_after_planning_failure, 1);
+        for mode in [CompactionMode::Normal, CompactionMode::VacuumMeaning] {
+            let mut filter = filter_for(b"abc", mode, true, false).await;
+            let decision = filter.filter(&entry).await.unwrap();
+            assert_eq!(decision, CompactionFilterDecision::Keep);
+            assert_eq!(filter.stats.raw_values_kept_after_planning_failure, 1);
+        }
     }
 
     #[tokio::test]
-    async fn force_mode_errors_on_planning_failure() {
-        let mut filter = filter_for(b"abc", CompactionMode::ForceRawToPlan, true, false).await;
+    async fn force_mode_requires_a_pure_plan() {
         let raw = ValueEnvelope::Raw(Bytes::from_static(b"z")).encode();
-        let entry = RowEntry {
+        let mut entry = RowEntry {
             key: Bytes::from_static(b"k"),
             value: ValueDeletable::Value(raw.into()),
             seq: 1,
@@ -512,7 +565,26 @@ mod tests {
             expire_ts: None,
         };
 
-        assert!(filter.filter(&entry).await.is_err());
+        for allow_literals in [false, true] {
+            let mut filter =
+                filter_for(b"abc", CompactionMode::ForceRawToPlan, true, allow_literals).await;
+            assert!(filter.filter(&entry).await.is_err());
+        }
+
+        entry.value =
+            ValueDeletable::Value(ValueEnvelope::Raw(Bytes::from_static(b"a")).encode().into());
+        let mut filter = filter_for(b"abc", CompactionMode::ForceRawToPlan, true, true).await;
+        let CompactionFilterDecision::Modify(ValueDeletable::Value(value)) =
+            filter.filter(&entry).await.unwrap()
+        else {
+            panic!("expected a rewrite of the locatable value");
+        };
+        let ValueEnvelope::Plan(plan) =
+            ValueEnvelope::decode(&value, &DecodeLimits::default()).unwrap()
+        else {
+            panic!("expected a plan");
+        };
+        assert!(matches!(plan.chunks.as_slice(), [ChunkRef::Located { .. }]));
     }
 
     #[tokio::test]
@@ -608,8 +680,8 @@ mod tests {
         filter.filter(&entry).await.unwrap();
 
         let stats = supplier.stats();
-        assert_eq!(stats.raw_values_converted, 1);
-        assert_eq!(stats.raw_bytes_converted, 3);
+        assert_eq!(stats.raw_value_rewrites_proposed, 1);
+        assert_eq!(stats.raw_bytes_proposed_for_rewrite, 3);
     }
 
     #[test]

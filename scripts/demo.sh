@@ -22,7 +22,7 @@ pilsmer() {
 mkdir -p "$DEMO_DIR"
 
 printf '{"total":49.99,"status":"paid"}' > "$DEMO_DIR/invoice.json"
-python3 -c 'import base64,sys; sys.stdout.buffer.write(base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII="))' > "$DEMO_DIR/tiny.png"
+python3 -c 'import base64,sys; sys.stdout.buffer.write(base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="))' > "$DEMO_DIR/tiny.png"
 
 printf 'demo_dir: %s\n' "$DEMO_DIR"
 printf 'demo_prefix_bytes: %s\n' "$DEMO_PREFIX_BYTES"

@@ -87,9 +87,13 @@ cargo run -q --bin pilsmer -- compact /tmp/pilsmer-demo/db --into-nonexistence -
 PiLSMer compaction filter installed. It still uses SlateDB's size-tiered
 scheduler, so it is workload-dependent. The default `--min-compaction-sources`
 is 4; use 2 for toy workloads with multiple flushed L0 files. `plan-key` is the
-clearer single-key demo. After the bounded run, `compact` prints aggregate
-compaction-filter stats from that process. Use `--runs <n>` to repeat bounded
-compactor windows as a manual stand-in for periodic compaction.
+clearer single-key demo. The filter reports proposed rewrites. A retried job
+can propose the same rewrite more than once. The command exits with an error if
+the final window leaves failed or unfinished jobs. Use `--runs <n>` to give
+unfinished jobs more windows to complete.
+
+Library callers pass the writer's `PiLsmOptions::read_options()` to the standalone
+compactor so its output uses the same stream registry and read limits.
 
 For maximum embarrassment:
 
@@ -135,7 +139,11 @@ Use `--disable-embedded-compactor` on writer commands when you want the
 standalone `compact` command to be the only compactor in the demo.
 
 `migrate --constant <from> --to <to>` replans existing values from one checked-in
-constant prefix to another, for example pi to e.
+constant prefix to another, for example pi to e. It selects plans that reference the
+source constant and exits with an error if any selected plans still reference it.
+
+The vacuum budget applies to scanning and preparing rewrites. Writes already in
+progress can finish after the deadline.
 
 `bench` writes into a new directory and refuses to reuse an existing path. It
 compares plain SlateDB values, PiLSMer raw envelopes, compact binary plans,
@@ -167,6 +175,8 @@ deleted. Planned values carry logical hashes and reconstruction verifies them.
 The wrapper enforces `max_reconstruct_bytes` for planned reads and scans. Use
 `scan_with_options(..., reconstruct: false)` or `scan_envelopes` for raw stored
 envelopes without reconstructing planned values.
+CLI diagnostics follow the latest manifest in SlateDB's write-free mode.
+Library callers can pass the writer's read options to `PiLsmReader::open_with_options`.
 
 ## Why
 

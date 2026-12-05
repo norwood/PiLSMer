@@ -39,6 +39,9 @@ impl<'a> Cursor<'a> {
 
         for _ in 0..10 {
             let byte = self.read_u8()?;
+            if shift == 63 && byte > 1 {
+                return Err(PiLsmError::VarintOverflow);
+            }
             value |= u64::from(byte & 0x7f) << shift;
             if byte & 0x80 == 0 {
                 return Ok(value);
@@ -91,4 +94,22 @@ pub(crate) fn varint_len(mut value: u64) -> u16 {
         len += 1;
     }
     len
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn varint_accepts_u64_max_and_rejects_overflow() {
+        let mut encoded = Vec::new();
+        put_varint(&mut encoded, u64::MAX);
+        assert_eq!(Cursor::new(&encoded).read_varint().unwrap(), u64::MAX);
+
+        *encoded.last_mut().unwrap() = 2;
+        assert_eq!(
+            Cursor::new(&encoded).read_varint(),
+            Err(PiLsmError::VarintOverflow)
+        );
+    }
 }

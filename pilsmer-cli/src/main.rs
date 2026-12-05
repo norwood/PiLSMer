@@ -11,14 +11,15 @@ use clap::{Parser, Subcommand, ValueEnum};
 use futures::stream::BoxStream;
 use pilsmer_core::{
     e_hex_fraction_prefix_stream, pi_hex_fraction_prefix_stream, sqrt2_hex_fraction_prefix_stream,
-    ByteStream, ExplainValue, PhilosophicalCompressionRatio, PlanCodec, PlanOptions, Planner,
-    Reconstructor, Sha256CounterStream, StreamIndex, StreamIndexOptions, StreamRegistry,
-    E_HEX_FRACTION_PREFIX_BYTES, PI_HEX_FRACTION_PREFIX_BYTES, SQRT2_HEX_FRACTION_PREFIX_BYTES,
+    ByteStream, ChunkRef, DecodeLimits, ExplainValue, PhilosophicalCompressionRatio, PlanCodec,
+    PlanOptions, Planner, Reconstructor, Sha256CounterStream, StreamId, StreamIndex,
+    StreamIndexOptions, StreamRegistry, ValueEnvelope, E_HEX_FRACTION_PREFIX_BYTES,
+    PI_HEX_FRACTION_PREFIX_BYTES, SQRT2_HEX_FRACTION_PREFIX_BYTES,
 };
 use pilsmer_slate::{
     run_compactor_with_options, CompactionMode, PiLsmCompactionFilterStats,
-    PiLsmCompactionFilterSupplier, PiLsmCompactorOptions, PiLsmDb, PiLsmMetrics, PiLsmOptions,
-    RewriteStatus,
+    PiLsmCompactionFilterSupplier, PiLsmCompactorOptions, PiLsmDb, PiLsmDbError, PiLsmMetrics,
+    PiLsmOptions, PiLsmReadOptions, PiLsmReader, RewriteStatus,
 };
 use slatedb::object_store::local::LocalFileSystem;
 use slatedb::object_store::path::Path as ObjectStorePath;
@@ -26,7 +27,8 @@ use slatedb::object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
 };
-use slatedb::Db;
+use slatedb::{Db, DbReaderMode};
+use tokio::time::{timeout_at, Instant as Deadline};
 
 #[derive(Parser, Debug)]
 #[command(name = "pilsmer")]
@@ -55,29 +57,35 @@ enum Command {
     },
     Put {
         path: PathBuf,
+        #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
         key: String,
         file: PathBuf,
     },
     Get {
         path: PathBuf,
+        #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
         key: String,
     },
     Delete {
         path: PathBuf,
+        #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
         key: String,
     },
     Explain {
         path: PathBuf,
+        #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
         key: String,
         #[arg(long)]
         philosophical: bool,
     },
     PlanKey {
         path: PathBuf,
+        #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
         key: String,
     },
     VacuumMeaning {
         path: PathBuf,
+        #[arg(required_unless_present = "all", conflicts_with = "all", value_parser = clap::builder::NonEmptyStringValueParser::new())]
         key: Option<String>,
         #[arg(long)]
         all: bool,
@@ -247,6 +255,7 @@ async fn main() -> Result<()> {
             db.close().await?;
         }
         Command::Put { path, key, file } => {
+            let value = read_value(&file, DecodeLimits::default().max_logical_len)?;
             let db = open_db_for_cli(
                 &path,
                 &plan_options,
@@ -254,24 +263,20 @@ async fn main() -> Result<()> {
                 disable_embedded_compactor,
             )
             .await?;
-            let value = read_value(&file)?;
             db.put(key.as_bytes(), value).await?;
             db.flush().await?;
             db.close().await?;
         }
         Command::Get { path, key } => {
-            let db = open_db_for_cli(
-                &path,
-                &plan_options,
-                stream_kind,
-                disable_embedded_compactor,
-            )
-            .await?;
-            let Some(value) = db.get(key.as_bytes()).await? else {
+            let db = open_cli_reader(&path).await?;
+            let value = db.get(key.as_bytes()).await;
+            let closed = db.close().await;
+            let value = value?;
+            closed?;
+            let Some(value) = value else {
                 bail!("key not found: {key}");
             };
             std::io::stdout().write_all(&value)?;
-            db.close().await?;
         }
         Command::Delete { path, key } => {
             let db = open_db_for_cli(
@@ -290,18 +295,15 @@ async fn main() -> Result<()> {
             key,
             philosophical: _,
         } => {
-            let db = open_db_for_cli(
-                &path,
-                &plan_options,
-                stream_kind,
-                disable_embedded_compactor,
-            )
-            .await?;
-            let Some(explain) = db.explain(key.as_bytes()).await? else {
+            let db = open_cli_reader(&path).await?;
+            let value = db.explain(key.as_bytes()).await;
+            let closed = db.close().await;
+            let value = value?;
+            closed?;
+            let Some(value) = value else {
                 bail!("key not found: {key}");
             };
-            print_explain(&explain);
-            db.close().await?;
+            print_explain(&value);
         }
         Command::PlanKey { path, key } => {
             let db = open_db_for_cli(
@@ -322,6 +324,25 @@ async fn main() -> Result<()> {
             all,
             budget,
         } => {
+            let budget = budget
+                .map(|budget| {
+                    Deadline::now()
+                        .checked_add(budget)
+                        .map(|_| budget)
+                        .context("vacuum budget is too large")
+                })
+                .transpose()?;
+            if budget.is_some_and(|budget| budget.is_zero()) {
+                if all {
+                    print_rewrite_all_report(&VacuumAllReport {
+                        timed_out: true,
+                        ..Default::default()
+                    });
+                } else {
+                    println!("timed_out: true");
+                }
+                return Ok(());
+            }
             let db = open_db_for_cli(
                 &path,
                 &plan_options,
@@ -329,32 +350,39 @@ async fn main() -> Result<()> {
                 disable_embedded_compactor,
             )
             .await?;
-            match (all, key) {
-                (true, None) => {
-                    let report = vacuum_all(&db, &plan_options, budget).await?;
+            let deadline = budget
+                .map(|budget| {
+                    Deadline::now()
+                        .checked_add(budget)
+                        .context("vacuum budget is too large")
+                })
+                .transpose()?;
+            match key {
+                None => {
+                    let report = vacuum_all(&db, &plan_options, deadline).await?;
                     print_rewrite_all_report(&report);
                 }
-                (false, Some(key)) => {
-                    let report = db.vacuum_meaning(key.as_bytes(), plan_options).await?;
-                    print_rewrite_status(report.status);
+                Some(key) => {
+                    match db
+                        .vacuum_meaning_before(key.as_bytes(), plan_options, deadline)
+                        .await
+                    {
+                        Ok(report) => print_rewrite_status(report.status),
+                        Err(PiLsmDbError::VacuumDeadline) => println!("timed_out: true"),
+                        Err(err) => return Err(err.into()),
+                    }
                 }
-                (true, Some(_)) => bail!("--all conflicts with a key argument"),
-                (false, None) => bail!("vacuum-meaning requires a key or --all"),
             }
             db.flush().await?;
             db.close().await?;
         }
         Command::Metrics { path } => {
-            let db = open_db_for_cli(
-                &path,
-                &plan_options,
-                stream_kind,
-                disable_embedded_compactor,
-            )
-            .await?;
-            let metrics = db.metrics().await?;
-            print_metrics(&metrics);
-            db.close().await?;
+            let db = open_cli_reader(&path).await?;
+            let value = db.metrics().await;
+            let closed = db.close().await;
+            let value = value?;
+            closed?;
+            print_metrics(&value);
         }
         Command::Shell { path } => {
             let db = open_db_for_cli(
@@ -376,12 +404,21 @@ async fn main() -> Result<()> {
                 migrate_options.max_prefix_len = default_constant_prefix_bytes(to);
             }
             let (object_store, db_path) = open_local_store(&path)?;
-            let runtime = build_migration_runtime(&migrate_options, constant, to).await?;
+            let target = match to {
+                ConstantKind::Pi => StreamKind::PiPrefix,
+                ConstantKind::E => StreamKind::EPrefix,
+                ConstantKind::Sqrt2 => StreamKind::Sqrt2Prefix,
+            };
+            let mut runtime = build_runtime(&migrate_options, target).await?;
+            runtime.opts.disable_embedded_compactor = disable_embedded_compactor;
             let db = PiLsmDb::open(db_path, object_store, runtime.opts).await?;
-            let report = migrate_all(&db, &migrate_options).await?;
+            let (report, remaining) = migrate_all(&db, &migrate_options, constant).await?;
             db.flush().await?;
             print_rewrite_all_report(&report);
             db.close().await?;
+            if remaining != 0 {
+                bail!("migration incomplete: {remaining} plans still use {constant:?}");
+            }
         }
         Command::Compact {
             path,
@@ -418,18 +455,28 @@ async fn main() -> Result<()> {
                 strict_envelopes,
                 !ignore_snapshot_representation_safety,
             );
-            for _ in 0..runs {
-                run_compactor_with_options(
+            let reader = runtime.opts.read_options();
+            for window in 1..=runs {
+                let result = run_compactor_with_options(
                     db_path.clone(),
                     object_store.clone(),
                     supplier.clone(),
+                    &reader,
                     PiLsmCompactorOptions {
                         run_for: Duration::from_millis(run_ms),
                         poll_interval: Duration::from_millis(poll_ms),
                         min_compaction_sources,
                     },
                 )
-                .await?;
+                .await;
+                match result {
+                    Ok(()) => {}
+                    Err(PiLsmDbError::CompactionIncomplete { failed: 0, .. }) if window < runs => {}
+                    Err(err) => {
+                        print_compaction_filter_stats(&supplier.stats());
+                        return Err(err.into());
+                    }
+                }
             }
             print_compaction_filter_stats(&supplier.stats());
         }
@@ -548,14 +595,20 @@ async fn run_shell(db: &PiLsmDb, plan_options: &PlanOptions) -> Result<()> {
                 print_explain(&explain);
             }
             ShellCommand::CompactIntoNonexistence => {
+                if plan_options.allow_literals {
+                    bail!("--allow-literals conflicts with COMPACT INTO NONEXISTENCE");
+                }
                 let compact_options = PlanOptions {
                     max_k: 1,
                     plan_codec: PlanCodec::CeremonialCbor,
                     ..plan_options.clone()
                 };
-                let report = plan_all(db, &compact_options).await?;
+                let (report, failed) = plan_all(db, &compact_options).await?;
                 db.flush().await?;
                 print_rewrite_all_report(&report);
+                if failed != 0 {
+                    bail!("forced planning failed for {failed} values");
+                }
             }
             ShellCommand::VacuumMeaning => {
                 let report = vacuum_all(db, plan_options, None).await?;
@@ -639,7 +692,7 @@ fn strip_matching_quotes(value: &str, quote: char) -> Option<&str> {
         .and_then(|value| value.strip_suffix(quote))
 }
 
-async fn plan_all(db: &PiLsmDb, plan_options: &PlanOptions) -> Result<VacuumAllReport> {
+async fn plan_all(db: &PiLsmDb, plan_options: &PlanOptions) -> Result<(VacuumAllReport, u64)> {
     let mut keys = Vec::new();
     let mut envelopes = db.scan_envelopes(..).await?;
     while let Some(kv) = envelopes.next().await? {
@@ -647,6 +700,7 @@ async fn plan_all(db: &PiLsmDb, plan_options: &PlanOptions) -> Result<VacuumAllR
     }
 
     let mut report = VacuumAllReport::default();
+    let mut failed = 0;
     for key in keys {
         let rewrite = db.plan_key(&key, plan_options.clone()).await?;
         report.visited += 1;
@@ -655,73 +709,133 @@ async fn plan_all(db: &PiLsmDb, plan_options: &PlanOptions) -> Result<VacuumAllR
             RewriteStatus::SkippedMissingKey | RewriteStatus::SkippedStaleSource => {
                 report.stale_or_missing += 1;
             }
-            RewriteStatus::KeptAlreadyPlanned
-            | RewriteStatus::SkippedPlanningFailed
-            | RewriteStatus::SkippedNotImproved => report.kept += 1,
+            RewriteStatus::SkippedPlanningFailed => {
+                failed += 1;
+                report.kept += 1;
+            }
+            RewriteStatus::KeptAlreadyPlanned | RewriteStatus::SkippedNotImproved => {
+                report.kept += 1;
+            }
         }
     }
 
-    Ok(report)
+    Ok((report, failed))
 }
 
-async fn migrate_all(db: &PiLsmDb, plan_options: &PlanOptions) -> Result<VacuumAllReport> {
-    let mut keys = Vec::new();
+fn uses_constant(envelope: &ValueEnvelope, constant: ConstantKind) -> bool {
+    let ValueEnvelope::Plan(plan) = envelope else {
+        return false;
+    };
+    plan.chunks.iter().any(|chunk| {
+        let ChunkRef::Located { stream_ix, .. } = chunk else {
+            return false;
+        };
+        matches!(
+            (&plan.streams[*stream_ix as usize].id, constant),
+            (StreamId::PiHexFractionPrefixV1 { .. }, ConstantKind::Pi)
+                | (StreamId::EHexFractionPrefixV1 { .. }, ConstantKind::E)
+                | (
+                    StreamId::Sqrt2HexFractionPrefixV1 { .. },
+                    ConstantKind::Sqrt2
+                )
+        )
+    })
+}
+
+async fn migrate_all(
+    db: &PiLsmDb,
+    plan_options: &PlanOptions,
+    constant: ConstantKind,
+) -> Result<(VacuumAllReport, u64)> {
+    let mut report = VacuumAllReport::default();
+    let mut remaining = 0;
     let mut envelopes = db.scan_envelopes(..).await?;
     while let Some(kv) = envelopes.next().await? {
-        keys.push(kv.key);
-    }
-
-    let mut report = VacuumAllReport::default();
-    for key in keys {
-        let rewrite = db.replan_key(&key, plan_options.clone()).await?;
+        if !uses_constant(&kv.envelope, constant) {
+            continue;
+        }
+        let rewrite = db
+            .replan_key_if(&kv.key, plan_options.clone(), |envelope| {
+                uses_constant(envelope, constant)
+            })
+            .await?;
         report.visited += 1;
         match rewrite.status {
             RewriteStatus::Rewritten => report.rewritten += 1,
-            RewriteStatus::SkippedMissingKey | RewriteStatus::SkippedStaleSource => {
+            RewriteStatus::SkippedMissingKey => report.stale_or_missing += 1,
+            RewriteStatus::SkippedStaleSource => {
                 report.stale_or_missing += 1;
+                if db
+                    .get_envelope(&kv.key)
+                    .await?
+                    .is_some_and(|current| uses_constant(&current, constant))
+                {
+                    remaining += 1;
+                }
             }
             RewriteStatus::KeptAlreadyPlanned
             | RewriteStatus::SkippedPlanningFailed
-            | RewriteStatus::SkippedNotImproved => report.kept += 1,
+            | RewriteStatus::SkippedNotImproved => {
+                report.kept += 1;
+                remaining += 1;
+            }
         }
     }
-
-    Ok(report)
+    Ok((report, remaining))
 }
 
 async fn vacuum_all(
     db: &PiLsmDb,
     plan_options: &PlanOptions,
-    budget: Option<Duration>,
+    deadline: Option<Deadline>,
 ) -> Result<VacuumAllReport> {
-    let start = Instant::now();
-    let mut keys = Vec::new();
-    let mut envelopes = db.scan_envelopes(..).await?;
-    while let Some(kv) = envelopes.next().await? {
-        keys.push(kv.key);
-    }
-
     let mut report = VacuumAllReport::default();
-    for key in keys {
-        if budget.is_some_and(|budget| start.elapsed() >= budget) {
-            report.timed_out = true;
-            break;
-        }
-
-        let rewrite = db.vacuum_meaning(&key, plan_options.clone()).await?;
-        report.visited += 1;
-        match rewrite.status {
-            RewriteStatus::Rewritten => report.rewritten += 1,
-            RewriteStatus::SkippedMissingKey | RewriteStatus::SkippedStaleSource => {
-                report.stale_or_missing += 1;
+    let result = async {
+        let mut envelopes = scan_before_deadline(deadline, db.scan_envelopes(..)).await?;
+        while let Some(kv) = scan_before_deadline(deadline, envelopes.next_before(deadline)).await?
+        {
+            let rewrite = db
+                .vacuum_meaning_before(&kv.key, plan_options.clone(), deadline)
+                .await?;
+            report.visited += 1;
+            match rewrite.status {
+                RewriteStatus::Rewritten => report.rewritten += 1,
+                RewriteStatus::SkippedMissingKey | RewriteStatus::SkippedStaleSource => {
+                    report.stale_or_missing += 1;
+                }
+                RewriteStatus::KeptAlreadyPlanned
+                | RewriteStatus::SkippedPlanningFailed
+                | RewriteStatus::SkippedNotImproved => report.kept += 1,
             }
-            RewriteStatus::KeptAlreadyPlanned
-            | RewriteStatus::SkippedPlanningFailed
-            | RewriteStatus::SkippedNotImproved => report.kept += 1,
         }
+        Ok::<_, PiLsmDbError>(())
     }
-
+    .await;
+    match result {
+        Ok(()) => {}
+        Err(PiLsmDbError::VacuumDeadline) => report.timed_out = true,
+        Err(err) => return Err(err.into()),
+    }
     Ok(report)
+}
+
+async fn scan_before_deadline<T>(
+    deadline: Option<Deadline>,
+    operation: impl std::future::Future<Output = pilsmer_slate::Result<T>>,
+) -> pilsmer_slate::Result<T> {
+    let Some(deadline) = deadline else {
+        return operation.await;
+    };
+    if Deadline::now() >= deadline {
+        return Err(PiLsmDbError::VacuumDeadline);
+    }
+    let result = timeout_at(deadline, operation)
+        .await
+        .map_err(|_| PiLsmDbError::VacuumDeadline)?;
+    if Deadline::now() >= deadline {
+        return Err(PiLsmDbError::VacuumDeadline);
+    }
+    result
 }
 
 fn parse_duration(input: &str) -> std::result::Result<Duration, String> {
@@ -1186,7 +1300,7 @@ const TINY_PNG_BYTES: &[u8] = &[
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
     0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00, 0x00, 0xb5, 0x1c, 0x0c,
     0x02, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0xfc, 0xff, 0x1f, 0x00,
-    0x03, 0x03, 0x02, 0x00, 0xef, 0xbf, 0xa7, 0xdb, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
+    0x03, 0x03, 0x02, 0x00, 0xef, 0xa2, 0xa7, 0x5b, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
     0xae, 0x42, 0x60, 0x82,
 ];
 
@@ -1218,8 +1332,8 @@ async fn bench_plain_slate(path: &Path, values: &[Vec<u8>]) -> Result<BenchResul
         logical_bytes += value.len() as u64;
     }
     let read_ms = read_start.elapsed().as_millis();
-    db.close().await?;
     let object_store_counts = object_store_counters.snapshot();
+    db.close().await?;
 
     Ok(BenchResult {
         workload: "plain-slate",
@@ -1257,41 +1371,15 @@ async fn bench_pilsmer_raw(
     let flush_ms = flush_start.elapsed().as_millis();
     let put_ms = put_start.elapsed().as_millis();
 
-    let read_start = Instant::now();
-    let mut read_latencies = Vec::with_capacity(values.len());
-    let mut logical_bytes = 0_u64;
-    let mut physical_value_bytes = 0_u64;
-    for ix in 0..values.len() {
-        let key = key_bytes(ix);
-        let op_start = Instant::now();
-        let Some(value) = db.get(&key).await? else {
-            bail!("missing PiLSMer raw bench key {ix}");
-        };
-        read_latencies.push(op_start.elapsed().as_micros());
-        logical_bytes += value.len() as u64;
-        let Some(explain) = db.explain(&key).await? else {
-            bail!("missing PiLSMer raw explain key {ix}");
-        };
-        physical_value_bytes += explain.physical_value_bytes;
-    }
-    let read_ms = read_start.elapsed().as_millis();
+    let mut result =
+        collect_pilsmer_read_result(&db, "pilsmer-raw", values.len(), &object_store_counters)
+            .await?;
+    result.put_ms = put_ms;
+    result.flush_ms = Some(flush_ms);
+    result.put_latency = latency_summary(put_latencies);
+    result.chunks = None;
     db.close().await?;
-    let object_store_counts = object_store_counters.snapshot();
-
-    Ok(BenchResult {
-        workload: "pilsmer-raw",
-        put_ms,
-        flush_ms: Some(flush_ms),
-        put_latency: latency_summary(put_latencies),
-        plan_ms: None,
-        read_ms,
-        read_latency: latency_summary(read_latencies),
-        reconstruction_hash_failures: Some(0),
-        object_store_counts: Some(object_store_counts),
-        logical_bytes,
-        physical_value_bytes: Some(physical_value_bytes),
-        chunks: None,
-    })
+    Ok(result)
 }
 
 async fn bench_pilsmer_planned(
@@ -1328,13 +1416,13 @@ async fn bench_pilsmer_planned(
     db.flush().await?;
     let plan_ms = plan_start.elapsed().as_millis();
 
-    let mut result = collect_pilsmer_read_result(&db, workload, values.len()).await?;
+    let mut result =
+        collect_pilsmer_read_result(&db, workload, values.len(), &object_store_counters).await?;
     result.put_ms = put_ms;
     result.flush_ms = Some(flush_ms);
     result.put_latency = latency_summary(put_latencies);
     result.plan_ms = Some(plan_ms);
     db.close().await?;
-    result.object_store_counts = Some(object_store_counters.snapshot());
     Ok(result)
 }
 
@@ -1398,13 +1486,18 @@ async fn bench_pilsmer_vacuumed(
     db.flush().await?;
     let rewrite_ms = rewrite_start.elapsed().as_millis();
 
-    let mut result = collect_pilsmer_read_result(&db, "pilsmer-vacuumed", values.len()).await?;
+    let mut result = collect_pilsmer_read_result(
+        &db,
+        "pilsmer-vacuumed",
+        values.len(),
+        &object_store_counters,
+    )
+    .await?;
     result.put_ms = put_ms;
     result.flush_ms = Some(flush_ms);
     result.put_latency = latency_summary(put_latencies);
     result.plan_ms = Some(rewrite_ms);
     db.close().await?;
-    result.object_store_counts = Some(object_store_counters.snapshot());
     Ok(result)
 }
 
@@ -1412,12 +1505,11 @@ async fn collect_pilsmer_read_result(
     db: &PiLsmDb,
     workload: &'static str,
     value_count: usize,
+    object_store_counters: &ObjectStoreCounters,
 ) -> Result<BenchResult> {
     let read_start = Instant::now();
     let mut read_latencies = Vec::with_capacity(value_count);
     let mut logical_bytes = 0_u64;
-    let mut physical_value_bytes = 0_u64;
-    let mut chunks = 0_u64;
     for ix in 0..value_count {
         let key = key_bytes(ix);
         let op_start = Instant::now();
@@ -1426,13 +1518,17 @@ async fn collect_pilsmer_read_result(
         };
         read_latencies.push(op_start.elapsed().as_micros());
         logical_bytes += value.len() as u64;
-        let Some(explain) = db.explain(&key).await? else {
-            bail!("missing PiLSMer bench explain key {ix}");
-        };
-        physical_value_bytes += explain.physical_value_bytes;
-        chunks += explain.chunks;
     }
     let read_ms = read_start.elapsed().as_millis();
+    let object_store_counts = object_store_counters.snapshot();
+
+    let mut physical_value_bytes = 0_u64;
+    let mut chunks = 0_u64;
+    let mut envelopes = db.scan_explain(..).await?;
+    while let Some(row) = envelopes.next().await? {
+        physical_value_bytes += row.explain.physical_value_bytes;
+        chunks += row.explain.chunks;
+    }
 
     Ok(BenchResult {
         workload,
@@ -1443,7 +1539,7 @@ async fn collect_pilsmer_read_result(
         read_ms,
         read_latency: latency_summary(read_latencies),
         reconstruction_hash_failures: Some(0),
-        object_store_counts: None,
+        object_store_counts: Some(object_store_counts),
         logical_bytes,
         physical_value_bytes: Some(physical_value_bytes),
         chunks: Some(chunks),
@@ -1641,9 +1737,15 @@ fn print_metrics(metrics: &PiLsmMetrics) {
 }
 
 fn print_compaction_filter_stats(stats: &PiLsmCompactionFilterStats) {
-    println!("raw_values_converted: {}", stats.raw_values_converted);
-    println!("raw_bytes_converted: {}", stats.raw_bytes_converted);
-    println!("plans_improved: {}", stats.plans_improved);
+    println!(
+        "raw_value_rewrites_proposed: {}",
+        stats.raw_value_rewrites_proposed
+    );
+    println!(
+        "raw_bytes_proposed_for_rewrite: {}",
+        stats.raw_bytes_proposed_for_rewrite
+    );
+    println!("plan_rewrites_proposed: {}", stats.plan_rewrites_proposed);
     println!("plans_kept: {}", stats.plans_kept);
     println!(
         "raw_values_kept_after_planning_failure: {}",
@@ -1685,6 +1787,18 @@ fn philosophical_compression_ratio(value: PhilosophicalCompressionRatio) -> Stri
         PhilosophicalCompressionRatio::Revoked => "revoked".to_string(),
         PhilosophicalCompressionRatio::Undefined => "NaN, but smug".to_string(),
     }
+}
+
+async fn open_cli_reader(path: &Path) -> Result<PiLsmReader> {
+    let (root, db_path) = split_db_path(path)?;
+    let object_store = Arc::new(LocalFileSystem::new_with_prefix(&root)?);
+    Ok(PiLsmReader::open_with_options(
+        db_path,
+        object_store,
+        DbReaderMode::FollowLatest,
+        PiLsmReadOptions::new(StreamRegistry::new().with_builtins()),
+    )
+    .await?)
 }
 
 async fn open_db_for_cli(
@@ -1939,8 +2053,9 @@ async fn build_runtime(plan_options: &PlanOptions, stream_kind: StreamKind) -> R
             plan_options.max_prefix_len,
         )?),
     };
-    let mut registry = StreamRegistry::new();
-    registry.register(stream.clone());
+    let registry = StreamRegistry::new()
+        .with_builtins()
+        .with_stream(stream.clone());
     let index = Arc::new(
         StreamIndex::build(
             stream,
@@ -1960,44 +2075,6 @@ async fn build_runtime(plan_options: &PlanOptions, stream_kind: StreamKind) -> R
     })
 }
 
-async fn build_migration_runtime(
-    plan_options: &PlanOptions,
-    from: ConstantKind,
-    to: ConstantKind,
-) -> Result<Runtime> {
-    let source = constant_stream(from, plan_options.max_prefix_len)?;
-    let target = constant_stream(to, plan_options.max_prefix_len)?;
-    let mut registry = StreamRegistry::new();
-    registry.register(source);
-    registry.register(target.clone());
-    let index = Arc::new(
-        StreamIndex::build(
-            target,
-            StreamIndexOptions {
-                max_prefix_len: plan_options.max_prefix_len,
-                max_k: plan_options.max_k,
-                max_index_memory_bytes: plan_options.max_index_memory_bytes,
-                max_offsets_per_kgram: plan_options.max_offsets_per_kgram,
-            },
-        )
-        .await?,
-    );
-    let planner = Planner::new(vec![index], registry.clone(), plan_options.clone());
-    Ok(Runtime {
-        opts: PiLsmOptions::new(registry.clone(), planner.clone()),
-        supplier: CompactionSupplierBuilder { registry, planner },
-    })
-}
-
-fn constant_stream(kind: ConstantKind, prefix_bytes: u64) -> Result<Arc<dyn ByteStream>> {
-    let stream: Arc<dyn ByteStream> = match kind {
-        ConstantKind::Pi => Arc::new(pi_hex_fraction_prefix_stream(prefix_bytes)?),
-        ConstantKind::E => Arc::new(e_hex_fraction_prefix_stream(prefix_bytes)?),
-        ConstantKind::Sqrt2 => Arc::new(sqrt2_hex_fraction_prefix_stream(prefix_bytes)?),
-    };
-    Ok(stream)
-}
-
 fn split_db_path(path: &Path) -> Result<(PathBuf, String)> {
     let root = path
         .parent()
@@ -2009,13 +2086,23 @@ fn split_db_path(path: &Path) -> Result<(PathBuf, String)> {
     Ok((root.to_path_buf(), name.to_string_lossy().to_string()))
 }
 
-fn read_value(file: &Path) -> Result<Vec<u8>> {
+fn read_value(file: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    let mut value = Vec::new();
+    let read_limit = max_bytes.saturating_add(1);
     if file == Path::new("-") {
-        let mut value = Vec::new();
-        std::io::stdin().read_to_end(&mut value)?;
-        return Ok(value);
+        std::io::stdin()
+            .lock()
+            .take(read_limit)
+            .read_to_end(&mut value)?;
+    } else {
+        std::fs::File::open(file)
+            .and_then(|input| input.take(read_limit).read_to_end(&mut value))
+            .with_context(|| format!("reading {}", file.display()))?;
     }
-    std::fs::read(file).with_context(|| format!("reading {}", file.display()))
+    if value.len() as u64 > max_bytes {
+        bail!("decode limit exceeded: raw_len");
+    }
+    Ok(value)
 }
 
 fn print_rewrite_status(status: RewriteStatus) {

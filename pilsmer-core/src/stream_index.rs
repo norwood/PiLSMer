@@ -19,6 +19,7 @@ pub struct IndexedChunk {
 pub struct StreamIndexOptions {
     pub max_prefix_len: u64,
     pub max_k: usize,
+    /// Combined budget for the prefix, retained tables, and construction buffers.
     pub max_index_memory_bytes: u64,
     pub max_offsets_per_kgram: u16,
 }
@@ -60,6 +61,9 @@ struct PackedKGramEntry {
 
 impl StreamIndex {
     pub async fn build(stream: Arc<dyn ByteStream>, options: StreamIndexOptions) -> Result<Self> {
+        if options.max_prefix_len > options.max_index_memory_bytes {
+            return Err(PiLsmError::IndexLimitExceeded("index memory budget"));
+        }
         let prefix_len = usize::try_from(options.max_prefix_len)
             .map_err(|_| PiLsmError::IndexLimitExceeded("prefix_len"))?;
         let prefix = stream.read_at(0, prefix_len).await?;
@@ -81,24 +85,29 @@ impl StreamIndex {
 
         let prefix_len = u64::try_from(prefix.len())
             .map_err(|_| PiLsmError::IndexLimitExceeded("prefix_len"))?;
+        let mut remaining_bytes = options
+            .max_index_memory_bytes
+            .checked_sub(prefix_len)
+            .and_then(|remaining| {
+                remaining
+                    .checked_sub((options.max_k * std::mem::size_of::<PackedKGramTable>()) as u64)
+            })
+            .ok_or(PiLsmError::IndexLimitExceeded("index memory budget"))?;
         let mut by_len = Vec::with_capacity(options.max_k);
-        let mut estimated_bytes = 0_u64;
 
         for k in 1..=options.max_k {
             if prefix.len() < k {
                 break;
             }
-            let table = PackedKGramTable::build(prefix, k, options.max_offsets_per_kgram)?;
-            let next_estimated_bytes = estimated_bytes
-                .checked_add(table.estimated_bytes())
-                .ok_or(PiLsmError::ArithmeticOverflow)?;
-            if next_estimated_bytes > options.max_index_memory_bytes {
+            let Some(table) =
+                PackedKGramTable::build(prefix, k, options.max_offsets_per_kgram, remaining_bytes)?
+            else {
                 if by_len.is_empty() {
                     return Err(PiLsmError::IndexLimitExceeded("index memory budget"));
                 }
                 break;
-            }
-            estimated_bytes = next_estimated_bytes;
+            };
+            remaining_bytes -= table.estimated_bytes();
             by_len.push(table);
         }
 
@@ -143,44 +152,82 @@ impl StreamIndex {
 }
 
 impl PackedKGramTable {
-    fn build(prefix: &[u8], k: usize, max_offsets_per_kgram: u16) -> Result<Self> {
-        let mut pairs = Vec::with_capacity(prefix.len() - k + 1);
-        for offset in 0..=(prefix.len() - k) {
-            pairs.push((
-                pack_kgram(&prefix[offset..offset + k])?,
-                u64::try_from(offset).map_err(|_| PiLsmError::IndexLimitExceeded("offset"))?,
-            ));
+    fn build(
+        prefix: &[u8],
+        k: usize,
+        max_offsets_per_kgram: u16,
+        budget: u64,
+    ) -> Result<Option<Self>> {
+        let window_count = prefix.len() - k + 1;
+        let scratch_bytes = window_count as u128 * std::mem::size_of::<u64>() as u128;
+        if scratch_bytes > budget as u128 {
+            return Ok(None);
         }
-        pairs.sort_unstable();
-
-        let mut entries = Vec::new();
-        let mut offsets = Vec::new();
-        let mut i = 0;
-        while i < pairs.len() {
-            let packed_key = pairs[i].0;
-            let offsets_start = offsets.len();
-            let mut retained = 0_u16;
-            while i < pairs.len() && pairs[i].0 == packed_key {
-                if retained < max_offsets_per_kgram {
-                    offsets.push(pairs[i].1);
-                    retained += 1;
+        let offset_bits = (window_count - 1)
+            .checked_ilog2()
+            .map_or(0, |bits| bits + 1);
+        let packed = k as u32 * 8 + offset_bits <= u64::BITS;
+        let mut windows = Vec::with_capacity(window_count);
+        let gram = |offset: u64| &prefix[offset as usize..offset as usize + k];
+        if packed {
+            // Sorting these integers orders each gram by key and then by offset.
+            let mask = u64::MAX >> (u64::BITS - k as u32 * 8);
+            let mut key = 0_u64;
+            for (index, &byte) in prefix.iter().enumerate() {
+                key = ((key << 8) | u64::from(byte)) & mask;
+                if index >= k - 1 {
+                    windows.push((key << offset_bits) | (index + 1 - k) as u64);
                 }
-                i += 1;
             }
-
+            windows.sort_unstable();
+        } else {
+            windows.extend(0..window_count as u64);
+            windows.sort_unstable_by(|&a, &b| gram(a).cmp(gram(b)).then_with(|| a.cmp(&b)));
+        }
+        let key_at = |window: u64| {
+            if packed {
+                window >> offset_bits
+            } else {
+                pack_kgram(gram(window)).expect("gram width was validated")
+            }
+        };
+        let offset_mask = if packed {
+            (1_u64 << offset_bits) - 1
+        } else {
+            u64::MAX
+        };
+        let groups = windows.chunk_by(|&a, &b| key_at(a) == key_at(b));
+        let limit = usize::from(max_offsets_per_kgram);
+        let mut entry_count = 0;
+        let mut offset_count = 0;
+        for group in groups.clone() {
+            entry_count += 1;
+            offset_count += group.len().min(limit);
+        }
+        let table_bytes = entry_count as u128 * std::mem::size_of::<PackedKGramEntry>() as u128
+            + offset_count as u128 * std::mem::size_of::<u64>() as u128;
+        if scratch_bytes + table_bytes > budget as u128 {
+            return Ok(None);
+        }
+        let mut entries = Vec::with_capacity(entry_count);
+        let mut offsets = Vec::with_capacity(offset_count);
+        for group in groups {
+            let offsets_start = offsets.len();
+            let retained = group.len().min(limit);
+            offsets.extend(group[..retained].iter().map(|&window| window & offset_mask));
             entries.push(PackedKGramEntry {
-                packed_key,
+                packed_key: key_at(group[0]),
                 offsets_start: u32::try_from(offsets_start)
                     .map_err(|_| PiLsmError::IndexLimitExceeded("offset table"))?,
-                offsets_len: retained,
+                offsets_len: retained as u16,
             });
         }
 
-        Ok(Self {
+        Ok(Some(Self {
             k: u8::try_from(k).map_err(|_| PiLsmError::IndexLimitExceeded("k"))?,
             entries,
             offsets,
-        })
+        }))
     }
 
     fn estimated_bytes(&self) -> u64 {
@@ -279,7 +326,7 @@ mod tests {
             StreamIndexOptions {
                 max_prefix_len: 4,
                 max_k: 3,
-                max_index_memory_bytes: 100,
+                max_index_memory_bytes: (3 * std::mem::size_of::<PackedKGramTable>()) as u64 + 140,
                 max_offsets_per_kgram: 4,
             },
         )

@@ -4,6 +4,8 @@ pub type Result<T> = std::result::Result<T, PiLsmError>;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PiLsmError {
+    #[error("deadline exceeded")]
+    DeadlineExceeded,
     #[error("invalid PLSM magic")]
     InvalidMagic,
     #[error("unsupported envelope version {0}")]
@@ -42,4 +44,11 @@ pub enum PiLsmError {
     IndexLimitExceeded(&'static str),
     #[error("arithmetic overflow")]
     ArithmeticOverflow,
+}
+
+pub(crate) fn check_deadline(deadline: Option<std::time::Instant>) -> Result<()> {
+    if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+        return Err(PiLsmError::DeadlineExceeded);
+    }
+    Ok(())
 }

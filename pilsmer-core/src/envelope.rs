@@ -1,7 +1,9 @@
+use std::time::Instant;
+
 use bytes::Bytes;
 
 use crate::codec::{checked_usize, put_u16_le, put_u32_le, put_varint, Cursor};
-use crate::error::{PiLsmError, Result};
+use crate::error::{check_deadline, PiLsmError, Result};
 use crate::plan::{compute_logical_hash, LogicalHash, LogicalHashKind, ReconstructionPlan};
 
 const MAGIC: &[u8; 4] = b"PLSM";
@@ -43,6 +45,46 @@ impl ValueEnvelope {
         self.encode_with_hash_kind(LogicalHashKind::Blake3_128)
     }
 
+    pub fn encode_before(&self, deadline: Option<Instant>) -> Result<Vec<u8>> {
+        check_deadline(deadline)?;
+        let encoded = match self {
+            Self::Plan(plan) => Self::encode_frame(
+                KIND_PLAN,
+                plan.logical_hash,
+                &plan.encode_payload_before(deadline)?,
+            ),
+            Self::Raw(_) => self.encode(),
+        };
+        check_deadline(deadline)?;
+        Ok(encoded)
+    }
+
+    pub fn encode_checked(
+        &self,
+        limits: &DecodeLimits,
+        max_reconstruct_bytes: u64,
+    ) -> Result<Vec<u8>> {
+        match self {
+            Self::Raw(bytes) => {
+                if bytes.len() as u64 > limits.max_logical_len {
+                    return Err(PiLsmError::DecodeLimitExceeded("raw_len"));
+                }
+                Ok(self.encode())
+            }
+            Self::Plan(plan) => {
+                if plan.logical_len > max_reconstruct_bytes {
+                    return Err(PiLsmError::DecodeLimitExceeded("max_reconstruct_bytes"));
+                }
+                let payload = plan.encode_payload();
+                if payload.len() as u64 > limits.max_encoded_plan_len {
+                    return Err(PiLsmError::DecodeLimitExceeded("plan_payload_len"));
+                }
+                ReconstructionPlan::decode_payload(&payload, plan.logical_hash, limits)?;
+                Ok(Self::encode_frame(KIND_PLAN, plan.logical_hash, &payload))
+            }
+        }
+    }
+
     pub fn encode_with_hash_kind(&self, raw_hash_kind: LogicalHashKind) -> Vec<u8> {
         let (kind, hash, payload) = match self {
             ValueEnvelope::Raw(bytes) => {
@@ -54,6 +96,10 @@ impl ValueEnvelope {
             ValueEnvelope::Plan(plan) => (KIND_PLAN, plan.logical_hash, plan.encode_payload()),
         };
 
+        Self::encode_frame(kind, hash, &payload)
+    }
+
+    fn encode_frame(kind: u8, hash: LogicalHash, payload: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);
         out.push(VERSION);
@@ -61,7 +107,7 @@ impl ValueEnvelope {
         put_u16_le(&mut out, 0);
         out.push(hash.kind.encode());
         put_varint(&mut out, payload.len() as u64);
-        out.extend_from_slice(&payload);
+        out.extend_from_slice(payload);
         out.extend_from_slice(&hash.bytes);
 
         let crc = crc32fast::hash(&out);
@@ -70,6 +116,15 @@ impl ValueEnvelope {
     }
 
     pub fn decode(input: &[u8], limits: &DecodeLimits) -> Result<Self> {
+        Self::decode_before(input, limits, None)
+    }
+
+    pub fn decode_before(
+        input: &[u8],
+        limits: &DecodeLimits,
+        deadline: Option<Instant>,
+    ) -> Result<Self> {
+        check_deadline(deadline)?;
         let mut cursor = Cursor::new(input);
         if cursor.read_exact(4)? != MAGIC {
             return Err(PiLsmError::InvalidMagic);
@@ -102,6 +157,7 @@ impl ValueEnvelope {
             .checked_sub(4)
             .ok_or(PiLsmError::UnexpectedEof)?;
         let actual_crc = crc32fast::hash(&input[..crc_start]);
+        check_deadline(deadline)?;
         if actual_crc != expected_crc {
             return Err(PiLsmError::FrameCrcMismatch);
         }
@@ -111,15 +167,15 @@ impl ValueEnvelope {
             bytes: hash_bytes,
         };
 
-        match kind {
+        let envelope = match kind {
             KIND_RAW => decode_raw_payload(payload, logical_hash, limits),
-            KIND_PLAN => Ok(ValueEnvelope::Plan(ReconstructionPlan::decode_payload(
-                payload,
-                logical_hash,
-                limits,
-            )?)),
+            KIND_PLAN => Ok(ValueEnvelope::Plan(
+                ReconstructionPlan::decode_payload_before(payload, logical_hash, limits, deadline)?,
+            )),
             other => Err(PiLsmError::UnknownEnvelopeKind(other)),
-        }
+        }?;
+        check_deadline(deadline)?;
+        Ok(envelope)
     }
 }
 
